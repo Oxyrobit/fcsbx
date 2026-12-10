@@ -56,16 +56,21 @@ Options:
   --memory MIB      RAM in MiB (default 4096)
   --disk GIB        size of the writable layer, sparse (default 20)
   --allow DOMAIN    extra allowed egress domain, repeatable; *.example.com = subdomains
+  -v, --volume HOST:GUEST[:ro|rw]
+                    extra shared directory, repeatable (max 8). READ-ONLY by default
+                    (unlike docker); ro is enforced on the host. Directories only.
+                    Fixed at creation: rm + create to change them.
   --git-rw          let the guest write .git (default: read-only, see SECURITY)
   --shell           attach bash instead of claude
 
 Examples:
   fcsbx run
   fcsbx run ~/src/app --allow api.example.com
+  fcsbx run -v ~/datasets:/data -v ~/.cache/pip:/home/agent/.cache/pip:rw
   fcsbx run -- -p "run the tests and fix failures"`},
 	{"create", "fcsbx create [OPTIONS] [DIR]", "create a sandbox without starting it",
-		`Same options as run (except --shell). Records the .git entries present in DIR
-as the trusted baseline.`},
+		`Same options as run (except --shell), including -v/--volume. Records the .git
+entries present in DIR and in rw volumes as the trusted baseline.`},
 	{"start", "fcsbx start NAME...", "boot sandboxes",
 		`Boots the VM (detached supervisor) and waits for ssh. Refuses to start if a .git
 appeared in the workspace since the last boot (see fcsbx check).`},
@@ -86,7 +91,7 @@ Example: fcsbx shell claude-app 'sudo apt-get install -y postgresql-client'`},
 --serial      guest console (kernel + systemd boot)
 --supervisor  host-side supervisor, cloud-hypervisor and virtiofsd messages`},
 	{"check", "fcsbx check [--accept] NAME...", "report .git created by the guest",
-		`A .git created inside the workspace by the guest (e.g. sub/.git with hooks or
+		`A .git created by the guest inside the workspace or a rw volume (e.g. sub/.git with hooks or
 core.fsmonitor) would run code on the host at your next git command there. It cannot
 be made read-only before it exists, so it is reported here, on stop, and blocks start.
 Inspect it (cat <path>/config; ls <path>/hooks), then --accept: it becomes trusted

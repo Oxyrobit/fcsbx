@@ -18,7 +18,7 @@ mount -t overlay overlay \
   -o lowerdir=/,upperdir=/run/fcsbx-up/upper,workdir=/run/fcsbx-up/work /run/fcsbx-up/root
 R=/run/fcsbx-up/root
 
-IP=$(arg ip); GW=$(arg gw); WS=$(arg ws); KEY=$(arg key); NAME=$(arg name)
+IP=$(arg ip); GW=$(arg gw); WS=$(arg ws); KEY=$(arg key); NAME=$(arg name); VOLS=$(arg vol)
 
 echo "${NAME:-fcsbx}" > $R/etc/hostname
 # fcsbx-host = host side of the tap; stable name because the tap (and GW) can change between boots
@@ -57,11 +57,29 @@ if [ ! -s "$S" ] && [ -s /etc/fcsbx/claude-settings.json ]; then
 fi
 sed -i -E "s#(\"ANTHROPIC_BASE_URL\": *\")http://[^\"]*#\1http://fcsbx-host:8080#" $H/.claude/settings.json 2>/dev/null || true
 
-# workspace: virtio-fs tag "ws" mounted at the same absolute path as on host
+# virtio-fs mounts. /etc/fstab lives in the persistent upper layer: drop what a
+# previous boot added (fcsbx block, and bare "ws" lines from older inits), re-add.
+F=$R/etc/fstab
+sed -i -e '/^# fcsbx-begin$/,/^# fcsbx-end$/d' -e '/^ws .* virtiofs /d' $F
+echo "# fcsbx-begin" >> $F
+# workspace: tag "ws" mounted at the same absolute path as on the host
 if [ -n "$WS" ]; then
   mkdir -p "$R$WS"
-  echo "ws $WS virtiofs defaults,noatime 0 0" >> $R/etc/fstab
+  echo "ws $WS virtiofs defaults,noatime 0 0" >> $F
 fi
+# volumes: fcsbx.vol=vol0:/guest/path:ro,vol1:/other:rw (ro also enforced on the host)
+OLDIFS=$IFS; IFS=','
+for V in $VOLS; do
+  TAG=${V%%:*}; REST=${V#*:}; P=${REST%:*}; MODE=${REST##*:}
+  mkdir -p "$R$P"
+  # parents created under the agent's home must belong to agent (e.g. ~/.cache)
+  case "$P" in /home/agent/*)
+    D=${P%/*}; while [ "$D" != /home/agent ]; do chown 1000:1000 "$R$D"; D=${D%/*}; done ;;
+  esac
+  echo "$TAG $P virtiofs defaults,noatime,$MODE,nofail 0 0" >> $F
+done
+IFS=$OLDIFS
+echo "# fcsbx-end" >> $F
 
 # settings.json is edited in place (not regenerated each boot): fsync it, the
 # upper fs stays busy under the overlay root and is never cleanly unmounted.

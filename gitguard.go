@@ -48,7 +48,7 @@ func findGitPaths(ws string) ([]string, error) {
 
 // newGitPaths: .git entries present now but not known when the sandbox last booted.
 func (s *Sandbox) newGitPaths() ([]string, error) {
-	cur, err := findGitPaths(s.Workspace)
+	cur, err := findGitPathsAll(s.gitRoots())
 	if err != nil {
 		return nil, err
 	}
@@ -74,7 +74,7 @@ func warnNewGit(s *Sandbox) bool {
 	if len(added) == 0 {
 		return false
 	}
-	fmt.Fprintf(os.Stderr, "\n!!! fcsbx: %d new .git in the workspace of %s since its last boot:\n", len(added), s.Name)
+	fmt.Fprintf(os.Stderr, "\n!!! fcsbx: %d new .git in the shared directories of %s (workspace, rw volumes) since its last boot:\n", len(added), s.Name)
 	for _, p := range added {
 		fmt.Fprintln(os.Stderr, "    ", p)
 	}
@@ -104,7 +104,7 @@ func cmdCheck(args []string) error {
 			return nil
 		}
 		if accept {
-			cur, err := findGitPaths(sb.Workspace)
+			cur, err := findGitPathsAll(sb.gitRoots())
 			if err != nil {
 				return err
 			}

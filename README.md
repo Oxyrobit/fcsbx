@@ -29,6 +29,7 @@ starting claude-myproject.. ready in 1.5s (10.213.0.2)
 - [Installation](#installation)
 - [Credentials](#credentials)
 - [Commands](#commands)
+- [Volumes](#volumes)
 - [Network policy](#network-policy)
 - [Templates](#templates)
 - [Security model](#security-model)
@@ -148,6 +149,7 @@ Options of `run` / `create`:
 | `--memory MIB` | 4096 | RAM |
 | `--disk GIB` | 20 | writable layer (sparse) |
 | `--allow DOMAIN` | | extra egress domain, repeatable, `*.example.com` for subdomains |
+| `-v`, `--volume HOST:GUEST[:ro\|rw]` | `ro` | extra shared directory, repeatable (see [Volumes](#volumes)) |
 | `--git-rw` | off | let the guest write `.git` (**dangerous**, see below) |
 | `--shell` | off | (`run`) attach bash instead of Claude |
 
@@ -157,6 +159,8 @@ Examples:
 fcsbx run                                    # current directory, interactive Claude
 fcsbx run ~/src/api --cpus 8 --memory 8192   # bigger VM
 fcsbx run --allow registry.terraform.io      # one more allowed domain for this sandbox
+fcsbx run -v ~/datasets:/data                # extra directory, read-only
+fcsbx run -v ~/.cache/pip:/home/agent/.cache/pip:rw   # shared pip cache, read-write
 fcsbx run -- -p "run the tests and fix them" # non-interactive Claude
 fcsbx run --shell                            # bash in the VM
 fcsbx shell claude-api 'sudo apt-get install -y postgresql-client'
@@ -167,6 +171,34 @@ fcsbx stop claude-api && fcsbx rm claude-api
 Inside the VM: user `agent` (uid 1000, passwordless `sudo`), Ubuntu 24.04, systemd, your project at
 the same path as on the host. Everything outside the workspace (installed packages, `~agent`) persists
 across `stop`/`start` and is discarded by `rm`.
+
+---
+
+## Volumes
+
+Like `docker run -v`, but **read-only by default**:
+
+```bash
+fcsbx run -v ~/datasets:/data \
+          -v ~/.cache/pip:/home/agent/.cache/pip:rw \
+          ~/src/project
+```
+
+- `HOST:GUEST[:ro|rw]`, repeatable (max 8). `HOST` must be a directory (virtio-fs cannot share a
+  single file); `~` is expanded. Parent directories created under `/home/agent` belong to `agent`.
+- **`ro` is enforced on the host** (`virtiofsd --readonly`): even root in the guest, after a
+  `mount -o remount,rw`, cannot write.
+- `rw` volumes get the same protection as the workspace: every `.git` inside is read-only for the
+  guest, and new `.git` are reported by `fcsbx check` / `stop` / `start`. Anything the host executes
+  from a `rw` volume is a guest → host channel: prefer `ro`.
+- Volumes are **fixed at creation** (`fcsbx rm NAME` then create again to change them);
+  `fcsbx ls` shows their count, `sandbox.json` the details.
+- Refused: your home directory or a parent of it, `~/.ssh`, `~/.claude`, fcsbx's own directories
+  (host side); system paths (`/etc`, `/usr`, `/proc`, `/run`, ...), `/home/agent` itself,
+  `~agent/.ssh`, `~agent/.claude`, anything overlapping the workspace or another volume, and paths
+  with spaces, quotes, `,` `:` `#` (guest side).
+- Requires a template built with fcsbx ≥ the version that added volumes; with an older template the
+  volumes are not mounted and `fcsbx start` warns.
 
 ---
 
@@ -226,6 +258,7 @@ The VM boundary (KVM + Cloud Hypervisor, with seccomp) isolates the guest from t
 point of any live-shared workspace is different: **anything the host later executes from the
 workspace is a guest → host channel**.
 
+- **Volumes are read-only by default**; `:rw` volumes are treated like the workspace below.
 - **`.git` is read-only for the guest** (default). Git hooks, `core.fsmonitor`, `core.pager`, aliases
   and filters in `.git` are executed by git on the host and never appear in `git diff`. Before
   virtiofsd starts, every `.git` in the workspace is bind-mounted read-only in a private user+mount
@@ -258,6 +291,8 @@ fcsbx run ──► fcsbx _supervise NAME (detached, one per VM)
                 ├─ proxies on 10.213.N.1:3128 / :8080  ◄──── HTTPS_PROXY / ANTHROPIC_BASE_URL
                 ├─ fcsbx _vfs (userns+mntns, .git ro)
                 │    └─ virtiofsd --sandbox namespace  ◄──── virtio-fs "ws" → same path
+                ├─ one virtiofsd per volume (--readonly ◄─── virtio-fs "volN" → GUEST path
+                │    unless :rw)
                 └─ cloud-hypervisor
                      ├─ vda: templates/T/rootfs-*.ext4 (ro, shared)  ┐ overlayfs = /
                      ├─ vdb: sandboxes/NAME/upper.ext4 (rw)          ┘ (fcsbx-init)
@@ -295,7 +330,7 @@ Environment overrides: `FCSBX_CH`, `FCSBX_VIRTIOFSD`, `FCSBX_KERNEL`, `XDG_DATA_
 | `virtiofsd: ... operation not permitted` | unprivileged user namespaces are disabled (see prerequisites) |
 | Claude: `API Error: 401` / `Please run /login` | no valid credential on the host: `fcsbx doctor`, see [Credentials](#credentials) |
 | `403 fcsbx: blocked by egress policy: <host>` | domain not allowlisted: edit `~/.config/fcsbx/allowlist` or `--allow` |
-| `refusing to start: new .git in the workspace` | a `.git` appeared in the workspace: inspect it, then `fcsbx check --accept NAME` |
+| `refusing to start: new .git in a shared directory` | a `.git` appeared in the workspace: inspect it, then `fcsbx check --accept NAME` |
 | `refusing to share ...` | the workspace is (or contains) a sensitive directory; use a project subdirectory |
 
 ---
@@ -304,6 +339,7 @@ Environment overrides: `FCSBX_CH`, `FCSBX_VIRTIOFSD`, `FCSBX_KERNEL`, `XDG_DATA_
 
 - No snapshot/restore (vhost-user-fs devices cannot be snapshotted); cold boot ~1.5 s.
 - Workspace paths containing spaces or quotes are refused (passed on the kernel command line).
+- Volumes: directories only, fixed at creation; each one adds a virtiofsd process and ~0.5 s of boot.
 - No Docker inside the sandbox yet; no GPU.
 - No per-sandbox CPU/IO quotas beyond the VM size.
 - Single host; no remote/cluster mode.

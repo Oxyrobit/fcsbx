@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -33,7 +34,8 @@ type Sandbox struct {
 	Allow     []string  `json:"allow,omitempty"`
 	GitRW     bool      `json:"git_rw,omitempty"`    // disable read-only .git guard
 	KnownGit  []string  `json:"known_git,omitempty"` // .git entries accepted by the user
-	LastTap   *int      `json:"last_tap,omitempty"`  // preferred tap: keeps the guest gateway stable
+	LastTap   *int      `json:"last_tap,omitempty"`
+	Volumes   []Volume  `json:"volumes,omitempty"` // preferred tap: keeps the guest gateway stable
 	Created   time.Time `json:"created"`
 }
 
@@ -135,8 +137,10 @@ func cmdRun(args []string, attach bool) error {
 	disk := fs.Int("disk", 20, "writable layer GiB")
 	shell := fs.Bool("shell", false, "attach bash instead of claude")
 	gitRW := fs.Bool("git-rw", false, "let the guest write .git (hooks/config run on the host!)")
-	var allow multiFlag
+	var allow, volSpecs multiFlag
 	fs.Var(&allow, "allow", "extra allowed domain")
+	fs.Var(&volSpecs, "v", "volume HOST:GUEST[:ro|rw]")
+	fs.Var(&volSpecs, "volume", "volume HOST:GUEST[:ro|rw]")
 	fs.Parse(args)
 	rest := fs.Args()
 	var extra []string
@@ -163,6 +167,17 @@ func cmdRun(args []string, attach bool) error {
 	if err := checkWorkspace(ws); err != nil {
 		return err
 	}
+	var vols []Volume
+	for _, spec := range volSpecs {
+		v, err := parseVolume(spec)
+		if err != nil {
+			return err
+		}
+		vols = append(vols, v)
+	}
+	if err := validateVolumes(vols, ws); err != nil {
+		return err
+	}
 	if *name == "" {
 		*name = strings.Trim(nameRe.ReplaceAllString(strings.ToLower("claude-"+filepath.Base(ws)), "-"), "-")
 		if old, err := loadSandbox(*name); err == nil && old.Workspace != ws {
@@ -172,12 +187,17 @@ func cmdRun(args []string, attach bool) error {
 
 	sb, err := loadSandbox(*name)
 	if err != nil {
-		if sb, err = createSandbox(*name, *tpl, ws, *cpus, *mem, *disk, allow, *gitRW); err != nil {
+		if sb, err = createSandbox(*name, *tpl, ws, *cpus, *mem, *disk, allow, *gitRW, vols); err != nil {
 			return err
 		}
 		fmt.Printf("created %s (workspace %s)\n", sb.Name, ws)
+		for _, v := range vols {
+			fmt.Printf("  volume %s\n", v)
+		}
 	} else if sb.Workspace != ws {
 		return fmt.Errorf("sandbox %s is bound to %s", sb.Name, sb.Workspace)
+	} else if len(vols) > 0 && !slices.Equal(vols, sb.Volumes) {
+		return fmt.Errorf("volumes of %s are fixed at creation (%d defined): fcsbx rm %s, then create it again", sb.Name, len(sb.Volumes), sb.Name)
 	}
 	if !attach {
 		return nil
@@ -215,7 +235,7 @@ func checkWorkspace(ws string) error {
 	return nil
 }
 
-func createSandbox(name, tpl, ws string, cpus, mem, disk int, allow []string, gitRW bool) (*Sandbox, error) {
+func createSandbox(name, tpl, ws string, cpus, mem, disk int, allow []string, gitRW bool, vols []Volume) (*Sandbox, error) {
 	if nameRe.MatchString(name) || name == "" {
 		return nil, fmt.Errorf("invalid name %q (a-z 0-9 -)", name)
 	}
@@ -224,9 +244,9 @@ func createSandbox(name, tpl, ws string, cpus, mem, disk int, allow []string, gi
 		return nil, err
 	}
 	sb := &Sandbox{Name: name, Template: tpl, Rootfs: rootfs, Workspace: ws, CPUs: cpus,
-		MemMiB: mem, DiskGiB: disk, Allow: allow, GitRW: gitRW, Created: time.Now()}
+		MemMiB: mem, DiskGiB: disk, Allow: allow, GitRW: gitRW, Volumes: vols, Created: time.Now()}
 	// .git present before the sandbox ever ran: trusted baseline
-	if sb.KnownGit, err = findGitPaths(ws); err != nil {
+	if sb.KnownGit, err = findGitPathsAll(sb.gitRoots()); err != nil {
 		return nil, err
 	}
 	if gitRW {
@@ -278,7 +298,7 @@ func startSandbox(name string) error {
 	if !sb.running() {
 		// a .git that appeared while the guest ran may carry host-executed hooks
 		if warnNewGit(sb) {
-			return fmt.Errorf("refusing to start: new .git in the workspace (fcsbx check NAME)")
+			return fmt.Errorf("refusing to start: new .git in a shared directory (fcsbx check NAME)")
 		}
 		self, _ := os.Executable()
 		logf, err := os.OpenFile(sb.path("supervisor.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
@@ -306,6 +326,7 @@ func startSandbox(name string) error {
 			}
 			if rt, ok := sb.runtime(); ok && sshReady(sb, rt) {
 				fmt.Fprintf(os.Stderr, " ready in %.1fs (%s)\n", time.Since(t0).Seconds(), rt.GuestIP)
+				checkVolumesMounted(sb, rt)
 				return nil
 			}
 			if time.Since(t0) > 90*time.Second {
@@ -316,6 +337,23 @@ func startSandbox(name string) error {
 		}
 	}
 	return nil
+}
+
+// checkVolumesMounted warns when the guest did not mount a volume (template built
+// before volume support: its fcsbx-init ignores fcsbx.vol).
+func checkVolumesMounted(sb *Sandbox, rt *Runtime) {
+	if len(sb.Volumes) == 0 {
+		return
+	}
+	var script []string
+	for _, v := range sb.Volumes {
+		script = append(script, "mountpoint -q "+shQuote(v.Guest)+" || echo "+shQuote(v.Guest))
+	}
+	out, err := exec.Command("ssh", append(sshArgs(sb, rt, false), strings.Join(script, "; "))...).Output()
+	if err == nil && len(strings.TrimSpace(string(out))) > 0 {
+		fmt.Fprintf(os.Stderr, "fcsbx: WARNING volumes not mounted in %s: %s\n  (template too old? fcsbx template build, then recreate the sandbox)\n",
+			sb.Name, strings.Join(strings.Fields(string(out)), " "))
+	}
 }
 
 func sshReady(sb *Sandbox, rt *Runtime) bool {
@@ -378,13 +416,13 @@ func cmdRm(args []string) error {
 
 func cmdLs() error {
 	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tSTATE\tIP\tTEMPLATE\tCPU/MEM\tWORKSPACE")
+	fmt.Fprintln(tw, "NAME\tSTATE\tIP\tTEMPLATE\tCPU/MEM\tVOLS\tWORKSPACE")
 	for _, sb := range allSandboxes() {
 		state, ip := "stopped", "-"
 		if rt, ok := sb.runtime(); ok {
 			state, ip = "running", rt.GuestIP
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d/%dM\t%s\n", sb.Name, state, ip, sb.Template, sb.CPUs, sb.MemMiB, sb.Workspace)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d/%dM\t%d\t%s\n", sb.Name, state, ip, sb.Template, sb.CPUs, sb.MemMiB, len(sb.Volumes), sb.Workspace)
 	}
 	return tw.Flush()
 }
@@ -551,23 +589,41 @@ func supervise(name string) error {
 	os.Remove(wsSock)
 	os.Remove(apiSock)
 
-	var roPaths []string
-	if !sb.GitRW {
-		if roPaths, err = findGitPaths(sb.Workspace); err != nil {
-			return err
+	// one virtiofsd per share: the workspace (tag ws) and each volume (tag volN)
+	type share struct {
+		tag, sock, dir string
+		rw             bool
+	}
+	shares := []share{{"ws", wsSock, sb.Workspace, true}}
+	for i, v := range sb.Volumes {
+		shares = append(shares, share{fmt.Sprintf("vol%d", i), sb.path(fmt.Sprintf("vol%d.sock", i)), v.Host, v.RW})
+	}
+	fsArgs := []string{"--fs"}
+	for _, sh := range shares {
+		os.Remove(sh.sock)
+		args := []string{"--socket-path", sh.sock, "--shared-dir", sh.dir,
+			"--sandbox", "namespace", "--cache", "auto", "--inode-file-handles=never",
+			"--xattr", "--log-level", "warn"}
+		var roPaths []string
+		if sh.rw && !sb.GitRW {
+			if roPaths, err = findGitPaths(sh.dir); err != nil {
+				return err
+			}
 		}
-	}
-	fmt.Printf("read-only .git guard: %d path(s)\n", len(roPaths))
-	vfs := virtiofsdCmd(vfsBin, []string{"--socket-path", wsSock, "--shared-dir", sb.Workspace,
-		"--sandbox", "namespace", "--cache", "auto", "--inode-file-handles=never",
-		"--xattr", "--log-level", "warn"}, roPaths)
-	vfs.Stdout, vfs.Stderr = os.Stdout, os.Stderr
-	if err := vfs.Start(); err != nil {
-		return fmt.Errorf("virtiofsd: %w", err)
-	}
-	defer vfs.Process.Kill()
-	if !waitFile(wsSock, 5*time.Second) {
-		return fmt.Errorf("virtiofsd socket did not appear")
+		if !sh.rw {
+			args = append(args, "--readonly") // enforced by virtiofsd on the host
+		}
+		fmt.Printf("share %s %s (%s): read-only .git guard: %d path(s)\n", sh.tag, sh.dir, map[bool]string{true: "rw", false: "ro"}[sh.rw], len(roPaths))
+		vfs := virtiofsdCmd(vfsBin, args, roPaths)
+		vfs.Stdout, vfs.Stderr = os.Stdout, os.Stderr
+		if err := vfs.Start(); err != nil {
+			return fmt.Errorf("virtiofsd %s: %w", sh.tag, err)
+		}
+		defer vfs.Process.Kill()
+		if !waitFile(sh.sock, 5*time.Second) {
+			return fmt.Errorf("virtiofsd socket %s did not appear", sh.tag)
+		}
+		fsArgs = append(fsArgs, "tag="+sh.tag+",socket="+sh.sock)
 	}
 
 	pub, err := os.ReadFile(sb.path("id_ed25519.pub"))
@@ -581,24 +637,30 @@ func supervise(name string) error {
 		"fcsbx.key=" + base64.StdEncoding.EncodeToString(pub),
 		"fcsbx.name=" + sb.Name,
 	}, " ")
+	if len(sb.Volumes) > 0 {
+		cmdline += " fcsbx.vol=" + volumesArg(sb.Volumes)
+	}
+	if len(cmdline) > 2000 {
+		return fmt.Errorf("kernel command line too long (%d > 2000 bytes): shorten paths or use fewer volumes", len(cmdline))
+	}
 	if strings.ContainsAny(sb.Workspace, " \t\n\"'") {
 		return fmt.Errorf("workspace path with spaces/quotes not supported")
 	}
 	mac := fmt.Sprintf("06:fc:5b:00:%02x:02", tap)
-	ch := exec.Command(chBin,
+	chArgs := []string{
 		"--kernel", kernelPath(),
 		"--cmdline", cmdline,
 		"--cpus", fmt.Sprintf("boot=%d", sb.CPUs),
 		"--memory", fmt.Sprintf("size=%dM,shared=on", sb.MemMiB),
-		"--disk", "path="+sb.Rootfs+",readonly=on,image_type=raw",
-		"path="+sb.path("upper.ext4")+",image_type=raw",
-		"--fs", "tag=ws,socket="+wsSock,
-		"--net", "tap="+tapName(tap)+",mac="+mac,
+		"--disk", "path=" + sb.Rootfs + ",readonly=on,image_type=raw",
+		"path=" + sb.path("upper.ext4") + ",image_type=raw",
+		"--net", "tap=" + tapName(tap) + ",mac=" + mac,
 		"--rng", "src=/dev/urandom",
-		"--serial", "file="+sb.path("serial.log"),
+		"--serial", "file=" + sb.path("serial.log"),
 		"--console", "off",
-		"--api-socket", "path="+apiSock,
-	)
+		"--api-socket", "path=" + apiSock,
+	}
+	ch := exec.Command(chBin, append(chArgs, fsArgs...)...)
 	ch.Stdout, ch.Stderr = os.Stdout, os.Stderr
 	ch.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	if err := ch.Start(); err != nil {
