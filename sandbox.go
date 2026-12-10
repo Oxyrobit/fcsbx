@@ -34,8 +34,11 @@ type Sandbox struct {
 	Allow     []string  `json:"allow,omitempty"`
 	GitRW     bool      `json:"git_rw,omitempty"`    // disable read-only .git guard
 	KnownGit  []string  `json:"known_git,omitempty"` // .git entries accepted by the user
-	LastTap   *int      `json:"last_tap,omitempty"`
-	Volumes   []Volume  `json:"volumes,omitempty"` // preferred tap: keeps the guest gateway stable
+	LastTap   *int      `json:"last_tap,omitempty"`  // preferred tap: keeps the guest gateway stable
+	Volumes   []Volume  `json:"volumes,omitempty"`
+	Ports     []Port    `json:"ports,omitempty"`
+	Env       []string  `json:"env,omitempty"`   // KEY=VALUE baked at creation (may hold secrets: file is 0600)
+	Clone     bool      `json:"clone,omitempty"` // guest works on a private git clone, host repo shared read-only
 	Created   time.Time `json:"created"`
 }
 
@@ -128,8 +131,9 @@ func flockNB(p string) (*os.File, bool) {
 var nameRe = regexp.MustCompile(`[^a-z0-9-]+`)
 
 func cmdRun(args []string, attach bool) error {
-	fs := flag.NewFlagSet("run", flag.ExitOnError)
-	fs.Usage = flagUsage(map[bool]string{true: "run", false: "create"}[attach])
+	cmdName := map[bool]string{true: "run", false: "create"}[attach]
+	fs := flag.NewFlagSet(cmdName, flag.ExitOnError)
+	fs.Usage = flagUsage(cmdName)
 	name := fs.String("name", "", "sandbox name")
 	tpl := fs.String("template", "claude", "template")
 	cpus := fs.Int("cpus", 4, "vCPUs")
@@ -137,11 +141,30 @@ func cmdRun(args []string, attach bool) error {
 	disk := fs.Int("disk", 20, "writable layer GiB")
 	shell := fs.Bool("shell", false, "attach bash instead of claude")
 	gitRW := fs.Bool("git-rw", false, "let the guest write .git (hooks/config run on the host!)")
-	var allow, volSpecs multiFlag
+	clone := fs.Bool("clone", false, "work on a private git clone inside the VM")
+	rm := fs.Bool("rm", false, "remove the sandbox when the session ends")
+	var detach bool
+	fs.BoolVar(&detach, "d", false, "start without attaching")
+	fs.BoolVar(&detach, "detach", false, "start without attaching")
+	var workdir string
+	fs.StringVar(&workdir, "w", "", "session working directory")
+	fs.StringVar(&workdir, "workdir", "", "session working directory")
+	var allow, volSpecs, portSpecs, envSpecs, envFiles multiFlag
 	fs.Var(&allow, "allow", "extra allowed domain")
 	fs.Var(&volSpecs, "v", "volume HOST:GUEST[:ro|rw]")
 	fs.Var(&volSpecs, "volume", "volume HOST:GUEST[:ro|rw]")
+	fs.Var(&portSpecs, "p", "publish [[HOST_IP:]HOST_PORT:]GUEST_PORT")
+	fs.Var(&portSpecs, "publish", "publish [[HOST_IP:]HOST_PORT:]GUEST_PORT")
+	fs.Var(&envSpecs, "e", "KEY=VALUE or KEY")
+	fs.Var(&envSpecs, "env", "KEY=VALUE or KEY")
+	fs.Var(&envFiles, "env-file", "file of KEY=VALUE lines")
 	fs.Parse(args)
+	if !attach && (*shell || *rm || detach || workdir != "") {
+		return fmt.Errorf("--shell, --rm, -d and -w only apply to run")
+	}
+	if *rm && detach {
+		return fmt.Errorf("--rm and -d are mutually exclusive")
+	}
 	rest := fs.Args()
 	var extra []string
 	for i, a := range rest {
@@ -178,6 +201,18 @@ func cmdRun(args []string, attach bool) error {
 	if err := validateVolumes(vols, ws); err != nil {
 		return err
 	}
+	var ports []Port
+	for _, spec := range portSpecs {
+		p, err := parsePort(spec)
+		if err != nil {
+			return err
+		}
+		ports = append(ports, p)
+	}
+	env, err := parseEnv(envSpecs, envFiles)
+	if err != nil {
+		return err
+	}
 	if *name == "" {
 		*name = strings.Trim(nameRe.ReplaceAllString(strings.ToLower("claude-"+filepath.Base(ws)), "-"), "-")
 		if old, err := loadSandbox(*name); err == nil && old.Workspace != ws {
@@ -186,18 +221,37 @@ func cmdRun(args []string, attach bool) error {
 	}
 
 	sb, err := loadSandbox(*name)
+	created := false
 	if err != nil {
-		if sb, err = createSandbox(*name, *tpl, ws, *cpus, *mem, *disk, allow, *gitRW, vols); err != nil {
+		if err := portConflict(*name, ports); err != nil {
 			return err
 		}
-		fmt.Printf("created %s (workspace %s)\n", sb.Name, ws)
+		sb = &Sandbox{Name: *name, Template: *tpl, Workspace: ws, CPUs: *cpus, MemMiB: *mem, DiskGiB: *disk,
+			Allow: allow, GitRW: *gitRW, Volumes: vols, Ports: ports, Env: env, Clone: *clone}
+		if err := createSandbox(sb); err != nil {
+			return err
+		}
+		created = true
+		fmt.Printf("created %s (workspace %s%s)\n", sb.Name, ws, map[bool]string{true: ", clone mode", false: ""}[sb.Clone])
 		for _, v := range vols {
 			fmt.Printf("  volume %s\n", v)
 		}
-	} else if sb.Workspace != ws {
-		return fmt.Errorf("sandbox %s is bound to %s", sb.Name, sb.Workspace)
-	} else if len(vols) > 0 && !slices.Equal(vols, sb.Volumes) {
-		return fmt.Errorf("volumes of %s are fixed at creation (%d defined): fcsbx rm %s, then create it again", sb.Name, len(sb.Volumes), sb.Name)
+		for _, p := range ports {
+			fmt.Printf("  port %s\n", p)
+		}
+	} else {
+		if sb.Workspace != ws {
+			return fmt.Errorf("sandbox %s is bound to %s", sb.Name, sb.Workspace)
+		}
+		if len(vols) > 0 && !slices.Equal(vols, sb.Volumes) {
+			return fmt.Errorf("volumes of %s are fixed at creation (%d defined): fcsbx rm %s, then create it again", sb.Name, len(sb.Volumes), sb.Name)
+		}
+		if *clone != sb.Clone && *clone {
+			return fmt.Errorf("%s already exists without --clone (fcsbx rm %s first)", sb.Name, sb.Name)
+		}
+		if len(ports) > 0 {
+			fmt.Fprintln(os.Stderr, "fcsbx: -p ignored for an existing sandbox (use fcsbx port publish)")
+		}
 	}
 	if !attach {
 		return nil
@@ -205,10 +259,30 @@ func cmdRun(args []string, attach bool) error {
 	if err := startSandbox(sb.Name); err != nil {
 		return err
 	}
-	if *shell {
-		return sshExec(sb, nil)
+	if detach {
+		fmt.Println(sb.Name)
+		return nil
 	}
-	return sshExec(sb, append([]string{"claude"}, extra...))
+	ses := session{env: env, workdir: workdir, wait: *rm}
+	if !*shell {
+		ses.cmd = append([]string{"claude"}, extra...)
+	}
+	if created {
+		ses.env = nil // baked into the sandbox; on re-attach -e applies to this session only
+	}
+	err = sb.attach(ses)
+	if *rm {
+		if sb.Clone {
+			if ferr := fetchClone(sb); ferr != nil {
+				fmt.Fprintln(os.Stderr, "fcsbx: fetch before --rm failed, sandbox kept:", ferr)
+				return err
+			}
+		}
+		stopSandbox(sb.Name)
+		os.RemoveAll(sb.dir())
+		fmt.Fprintln(os.Stderr, "removed", sb.Name)
+	}
+	return err
 }
 
 type multiFlag []string
@@ -235,25 +309,28 @@ func checkWorkspace(ws string) error {
 	return nil
 }
 
-func createSandbox(name, tpl, ws string, cpus, mem, disk int, allow []string, gitRW bool, vols []Volume) (*Sandbox, error) {
+func createSandbox(sb *Sandbox) error {
+	name := sb.Name
 	if nameRe.MatchString(name) || name == "" {
-		return nil, fmt.Errorf("invalid name %q (a-z 0-9 -)", name)
+		return fmt.Errorf("invalid name %q (a-z 0-9 -)", name)
 	}
-	rootfs, err := currentRootfs(tpl)
+	rootfs, err := currentRootfs(sb.Template)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	sb := &Sandbox{Name: name, Template: tpl, Rootfs: rootfs, Workspace: ws, CPUs: cpus,
-		MemMiB: mem, DiskGiB: disk, Allow: allow, GitRW: gitRW, Volumes: vols, Created: time.Now()}
+	sb.Rootfs, sb.Created = rootfs, time.Now()
+	if sb.Clone && !isGitTopLevel(sb.Workspace) {
+		return fmt.Errorf("--clone needs %s to be the top level of a git repository (with a .git directory)", sb.Workspace)
+	}
 	// .git present before the sandbox ever ran: trusted baseline
 	if sb.KnownGit, err = findGitPathsAll(sb.gitRoots()); err != nil {
-		return nil, err
+		return err
 	}
-	if gitRW {
+	if sb.GitRW && !sb.Clone {
 		fmt.Fprintln(os.Stderr, "fcsbx: WARNING --git-rw: the guest can plant git hooks/config that run on the host")
 	}
 	if err := os.MkdirAll(sb.dir(), 0700); err != nil {
-		return nil, err
+		return err
 	}
 	ok := false
 	defer func() {
@@ -264,28 +341,28 @@ func createSandbox(name, tpl, ws string, cpus, mem, disk int, allow []string, gi
 	// writable layer: sparse file + empty ext4 (overlay upper, mounted by fcsbx-init)
 	up := sb.path("upper.ext4")
 	if err := os.WriteFile(up, nil, 0600); err != nil {
-		return nil, err
+		return err
 	}
-	if err := os.Truncate(up, int64(disk)<<30); err != nil {
-		return nil, err
+	if err := os.Truncate(up, int64(sb.DiskGiB)<<30); err != nil {
+		return err
 	}
 	mkfs := "/sbin/mkfs.ext4"
 	if _, err := os.Stat(mkfs); err != nil {
 		mkfs = "mkfs.ext4"
 	}
 	if out, err := exec.Command(mkfs, "-q", "-F", "-L", "fcsbx-upper", "-m", "0", up).CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("mkfs.ext4: %v: %s", err, out)
+		return fmt.Errorf("mkfs.ext4: %v: %s", err, out)
 	}
 	// per-sandbox ssh identity
 	if out, err := exec.Command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "fcsbx-"+name,
 		"-f", sb.path("id_ed25519")).CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("ssh-keygen: %v: %s", err, out)
+		return fmt.Errorf("ssh-keygen: %v: %s", err, out)
 	}
 	if err := writeJSON(sb.path("sandbox.json"), sb); err != nil {
-		return nil, err
+		return err
 	}
 	ok = true
-	return sb, nil
+	return nil
 }
 
 // ---- start / stop / rm ----
@@ -327,7 +404,7 @@ func startSandbox(name string) error {
 			if rt, ok := sb.runtime(); ok && sshReady(sb, rt) {
 				fmt.Fprintf(os.Stderr, " ready in %.1fs (%s)\n", time.Since(t0).Seconds(), rt.GuestIP)
 				checkVolumesMounted(sb, rt)
-				return nil
+				return ensureClone(sb, rt)
 			}
 			if time.Since(t0) > 90*time.Second {
 				fmt.Fprintln(os.Stderr)
@@ -414,26 +491,49 @@ func cmdRm(args []string) error {
 	})
 }
 
-func cmdLs() error {
+func cmdLs(args []string) error {
+	if slices.Contains(args, "-q") || slices.Contains(args, "--quiet") {
+		for _, sb := range allSandboxes() {
+			fmt.Println(sb.Name)
+		}
+		return nil
+	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tSTATE\tIP\tTEMPLATE\tCPU/MEM\tVOLS\tWORKSPACE")
+	fmt.Fprintln(tw, "NAME\tSTATE\tIP\tTEMPLATE\tCPU/MEM\tVOLS\tPORTS\tWORKSPACE")
 	for _, sb := range allSandboxes() {
 		state, ip := "stopped", "-"
 		if rt, ok := sb.runtime(); ok {
 			state, ip = "running", rt.GuestIP
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d/%dM\t%d\t%s\n", sb.Name, state, ip, sb.Template, sb.CPUs, sb.MemMiB, len(sb.Volumes), sb.Workspace)
+		var ports []string
+		for _, p := range sb.Ports {
+			ports = append(ports, fmt.Sprintf("%d->%d", p.HostPort, p.GuestPort))
+		}
+		pstr := strings.Join(ports, ",")
+		if pstr == "" {
+			pstr = "-"
+		}
+		ws := sb.Workspace
+		if sb.Clone {
+			ws += " (clone)"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d/%dM\t%d\t%s\t%s\n", sb.Name, state, ip, sb.Template, sb.CPUs, sb.MemMiB, len(sb.Volumes), pstr, ws)
 	}
 	return tw.Flush()
 }
 
 // ---- ssh ----
 
-func sshArgs(sb *Sandbox, rt *Runtime, tty bool) []string {
-	a := []string{"-i", sb.path("id_ed25519"), "-o", "IdentitiesOnly=yes",
+// sshOpts: options shared by ssh, scp and git (GIT_SSH_COMMAND); no spaces in values.
+func sshOpts(sb *Sandbox) []string {
+	return []string{"-i", sb.path("id_ed25519"), "-o", "IdentitiesOnly=yes",
 		// host key is regenerated per sandbox on a private point-to-point link
 		"-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
 		"-o", "LogLevel=ERROR", "-o", "ConnectTimeout=2", "-o", "BatchMode=yes"}
+}
+
+func sshArgs(sb *Sandbox, rt *Runtime, tty bool) []string {
+	a := sshOpts(sb)
 	if tty {
 		a = append(a, "-t", "-o", "SendEnv=TERM COLORTERM")
 	}
@@ -442,30 +542,62 @@ func sshArgs(sb *Sandbox, rt *Runtime, tty bool) []string {
 
 func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
-// sshExec replaces the current process with an interactive ssh session in the
-// workspace directory (login shell so /etc/profile.d proxy env is loaded).
-func sshExec(sb *Sandbox, cmd []string) error {
-	rt, ok := sb.runtime()
-	if !ok {
-		return fmt.Errorf("%s is not running", sb.Name)
-	}
-	script := "cd " + shQuote(sb.Workspace) + " && exec bash -l"
-	if len(cmd) > 0 {
-		q := make([]string, len(cmd))
-		for i, c := range cmd {
-			q[i] = shQuote(c)
-		}
-		script = "cd " + shQuote(sb.Workspace) + " && exec bash -lc " + shQuote("exec "+strings.Join(q, " "))
-	}
-	return sshRun(sb, rt, script)
+// session describes what to run over ssh in the guest.
+type session struct {
+	cmd     []string // argv (quoted); nil = interactive login shell
+	script  string   // shell snippet instead of cmd
+	env     []string // KEY=VALUE for this session, on top of the sandbox's baked env
+	workdir string   // absolute or relative to the workspace
+	wait    bool     // run ssh as a child (needed for --rm) instead of exec'ing it
 }
 
-func sshExecScript(sb *Sandbox, cmd string) error {
+// attach runs a session in the workspace through a login shell (so /etc/profile.d
+// proxy settings apply). Env values travel on ssh stdin into a 0600 file that the
+// session sources and deletes: they never appear on a command line.
+func (sb *Sandbox) attach(ses session) error {
 	rt, ok := sb.runtime()
 	if !ok {
 		return fmt.Errorf("%s is not running", sb.Name)
 	}
-	return sshRun(sb, rt, "cd "+shQuote(sb.Workspace)+" && exec bash -lc "+shQuote(cmd))
+	wd := sb.Workspace
+	if ses.workdir != "" {
+		wd = ses.workdir
+		if !filepath.IsAbs(wd) {
+			wd = filepath.Join(sb.Workspace, wd)
+		}
+	}
+	pre := ""
+	if env := mergeEnv(sb.Env, ses.env); len(env) > 0 {
+		var b strings.Builder
+		for _, kv := range env {
+			k, v, _ := strings.Cut(kv, "=")
+			b.WriteString("export " + k + "=" + shQuote(v) + "\n")
+		}
+		f := fmt.Sprintf(".fcsbx/env.%d", time.Now().UnixNano())
+		c := exec.Command("ssh", append(sshArgs(sb, rt, false), "umask 077 && mkdir -p ~/.fcsbx && cat > ~/"+f)...)
+		c.Stdin = strings.NewReader(b.String())
+		if out, err := c.CombinedOutput(); err != nil {
+			return fmt.Errorf("sending env: %v: %s", err, out)
+		}
+		pre = ". ~/" + f + " && rm -f ~/" + f + " && "
+	}
+	script := "cd " + shQuote(wd) + " && " + pre + "exec bash -l"
+	switch {
+	case ses.script != "":
+		script = "cd " + shQuote(wd) + " && " + pre + "exec bash -lc " + shQuote(ses.script)
+	case len(ses.cmd) > 0:
+		q := make([]string, len(ses.cmd))
+		for i, c := range ses.cmd {
+			q[i] = shQuote(c)
+		}
+		script = "cd " + shQuote(wd) + " && " + pre + "exec bash -lc " + shQuote("exec "+strings.Join(q, " "))
+	}
+	if ses.wait {
+		c := exec.Command("ssh", append(sshArgs(sb, rt, true), script)...)
+		c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
+		return c.Run()
+	}
+	return sshRun(sb, rt, script)
 }
 
 func sshRun(sb *Sandbox, rt *Runtime, script string) error {
@@ -487,9 +619,9 @@ func cmdShell(args []string) error {
 	}
 	sb, _ := loadSandbox(args[0])
 	if len(args) > 1 { // ssh semantics: words joined, interpreted by the guest shell
-		return sshExecScript(sb, strings.Join(args[1:], " "))
+		return sb.attach(session{script: strings.Join(args[1:], " ")})
 	}
-	return sshExec(sb, nil)
+	return sb.attach(session{})
 }
 
 func cmdLogs(args []string) error {
@@ -594,7 +726,7 @@ func supervise(name string) error {
 		tag, sock, dir string
 		rw             bool
 	}
-	shares := []share{{"ws", wsSock, sb.Workspace, true}}
+	shares := []share{{"ws", wsSock, sb.Workspace, !sb.Clone}} // clone mode: host repo read-only
 	for i, v := range sb.Volumes {
 		shares = append(shares, share{fmt.Sprintf("vol%d", i), sb.path(fmt.Sprintf("vol%d.sock", i)), v.Host, v.RW})
 	}
@@ -640,6 +772,9 @@ func supervise(name string) error {
 	if len(sb.Volumes) > 0 {
 		cmdline += " fcsbx.vol=" + volumesArg(sb.Volumes)
 	}
+	if sb.Clone {
+		cmdline += " fcsbx.clone=1"
+	}
 	if len(cmdline) > 2000 {
 		return fmt.Errorf("kernel command line too long (%d > 2000 bytes): shorten paths or use fewer volumes", len(cmdline))
 	}
@@ -676,17 +811,35 @@ func supervise(name string) error {
 	exited := make(chan error, 1)
 	go func() { exited <- ch.Wait() }()
 	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGUSR1)
 
-	select {
-	case err := <-exited:
-		fmt.Println("vm exited:", err)
-		return nil
-	case s := <-sig:
-		fmt.Println("got", s, "- shutting down guest")
+	// published ports: host listeners relayed to the guest, reloaded on SIGUSR1
+	pm := newPortManager(rt.GuestIP, sb.path("ports-status.json"))
+	pm.apply(sb.Ports)
+	defer pm.closeAll()
+	defer os.Remove(sb.path("ports-status.json"))
+
+wait:
+	for {
+		select {
+		case err := <-exited:
+			fmt.Println("vm exited:", err)
+			return nil
+		case s := <-sig:
+			if s == syscall.SIGUSR1 {
+				if cur, err := loadSandbox(sb.Name); err == nil {
+					pm.apply(cur.Ports)
+				}
+				continue
+			}
+			fmt.Println("got", s, "- shutting down guest")
+			break wait
+		}
 	}
-	// graceful: poweroff via ssh, then ACPI power button, then kill
-	exec.Command("ssh", append(sshArgs(sb, rt, false), "sudo systemctl poweroff")...).Run()
+	// graceful: flush the writable layer, poweroff via ssh, then ACPI power button, then kill.
+	// The explicit sync matters: the overlay upper fs cannot be unmounted at shutdown
+	// and systemd's final sync does not reach it (data written just before stop was lost).
+	exec.Command("ssh", append(sshArgs(sb, rt, false), "sudo sync -f / ; sync ; sudo systemctl poweroff")...).Run()
 	select {
 	case <-exited:
 		fmt.Println("vm powered off")

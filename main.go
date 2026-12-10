@@ -45,7 +45,21 @@ func main() {
 	case "rm":
 		err = cmdRm(args)
 	case "ls", "list", "ps":
-		err = cmdLs()
+		err = cmdLs(args)
+	case "port":
+		err = cmdPort(args)
+	case "cp":
+		err = cmdCp(args)
+	case "inspect":
+		err = cmdInspect(args)
+	case "prune":
+		err = cmdPrune(args)
+	case "df":
+		err = cmdDf()
+	case "completion":
+		err = cmdCompletion(args)
+	case "fetch":
+		err = cmdFetch(args)
 	case "shell", "exec":
 		err = cmdShell(args)
 	case "logs":

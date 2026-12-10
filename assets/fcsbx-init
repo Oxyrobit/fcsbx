@@ -18,7 +18,7 @@ mount -t overlay overlay \
   -o lowerdir=/,upperdir=/run/fcsbx-up/upper,workdir=/run/fcsbx-up/work /run/fcsbx-up/root
 R=/run/fcsbx-up/root
 
-IP=$(arg ip); GW=$(arg gw); WS=$(arg ws); KEY=$(arg key); NAME=$(arg name); VOLS=$(arg vol)
+IP=$(arg ip); GW=$(arg gw); WS=$(arg ws); KEY=$(arg key); NAME=$(arg name); VOLS=$(arg vol); CLONE=$(arg clone)
 
 echo "${NAME:-fcsbx}" > $R/etc/hostname
 # fcsbx-host = host side of the tap; stable name because the tap (and GW) can change between boots
@@ -62,8 +62,13 @@ sed -i -E "s#(\"ANTHROPIC_BASE_URL\": *\")http://[^\"]*#\1http://fcsbx-host:8080
 F=$R/etc/fstab
 sed -i -e '/^# fcsbx-begin$/,/^# fcsbx-end$/d' -e '/^ws .* virtiofs /d' $F
 echo "# fcsbx-begin" >> $F
-# workspace: tag "ws" mounted at the same absolute path as on the host
-if [ -n "$WS" ]; then
+# workspace: tag "ws" mounted at the same absolute path as on the host, or in
+# clone mode: host repo read-only at /mnt/fcsbx-src, the guest clones it to $WS
+if [ -n "$WS" ] && [ "$CLONE" = 1 ]; then
+  mkdir -p "$R/mnt/fcsbx-src" "$R$WS"
+  chown 1000:1000 "$R$WS"
+  echo "ws /mnt/fcsbx-src virtiofs defaults,noatime,ro 0 0" >> $F
+elif [ -n "$WS" ]; then
   mkdir -p "$R$WS"
   echo "ws $WS virtiofs defaults,noatime 0 0" >> $F
 fi
@@ -80,6 +85,24 @@ for V in $VOLS; do
 done
 IFS=$OLDIFS
 echo "# fcsbx-end" >> $F
+
+# flush the writable layer at the very end of any shutdown (guest poweroff, ACPI):
+# the upper fs stays busy under the overlay root, systemd cannot unmount it and its
+# own final sync does not reach it -> recently written data was lost
+U=$R/etc/systemd/system
+cat > $U/fcsbx-final-sync.service <<UNIT
+[Unit]
+Description=fcsbx: flush the writable layer before power off
+DefaultDependencies=no
+After=umount.target
+Before=final.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sync
+UNIT
+mkdir -p $U/final.target.wants
+ln -sf ../fcsbx-final-sync.service $U/final.target.wants/fcsbx-final-sync.service
 
 # settings.json is edited in place (not regenerated each boot): fsync it, the
 # upper fs stays busy under the overlay root and is never cleanly unmounted.

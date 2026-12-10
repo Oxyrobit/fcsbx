@@ -60,16 +60,32 @@ Options:
                     extra shared directory, repeatable (max 8). READ-ONLY by default
                     (unlike docker); ro is enforced on the host. Directories only.
                     Fixed at creation: rm + create to change them.
+  -p, --publish [[HOST_IP:]HOST_PORT:]GUEST_PORT
+                    publish a guest TCP port on the host, repeatable. Host IP defaults
+                    to 127.0.0.1 (not 0.0.0.0). Applied at creation; later changes:
+                    fcsbx port publish/unpublish
+  -e, --env KEY=VALUE|KEY
+                    environment variable, repeatable (bare KEY: value from your shell).
+                    Baked into the sandbox at creation; on re-attach, session only
+  --env-file FILE   KEY=VALUE lines (# comments), repeatable; -e wins
+  --clone           git workflow: the host repo is shared READ-ONLY and the agent works
+                    on a private clone inside the VM (same path, origin = host repo).
+                    Get its branches with: fcsbx fetch NAME
   --git-rw          let the guest write .git (default: read-only, see SECURITY)
   --shell           attach bash instead of claude
+  -w, --workdir DIR session working directory (absolute or relative to the workspace)
+  -d, --detach      create/start and print the name, do not attach
+  --rm              remove the sandbox when the session ends (clone mode: fetch first)
 
 Examples:
   fcsbx run
   fcsbx run ~/src/app --allow api.example.com
   fcsbx run -v ~/datasets:/data -v ~/.cache/pip:/home/agent/.cache/pip:rw
+  fcsbx run -p 3000 -e NODE_ENV=development
+  fcsbx run --clone --rm -- -p "fix issue #42 on a new branch"
   fcsbx run -- -p "run the tests and fix failures"`},
 	{"create", "fcsbx create [OPTIONS] [DIR]", "create a sandbox without starting it",
-		`Same options as run (except --shell), including -v/--volume. Records the .git
+		`Same options as run except --shell, --rm, -d, -w. Records the .git
 entries present in DIR and in rw volumes as the trusted baseline.`},
 	{"start", "fcsbx start NAME...", "boot sandboxes",
 		`Boots the VM (detached supervisor) and waits for ssh. Refuses to start if a .git
@@ -80,7 +96,30 @@ Reports .git entries created in the workspace while the sandbox ran.`},
 	{"rm", "fcsbx rm [-f] NAME...", "delete sandboxes",
 		`Deletes the sandbox state (writable layer, ssh key, logs). The workspace directory
 on the host is never touched. -f stops a running sandbox first.`},
-	{"ls", "fcsbx ls", "list sandboxes", `Aliases: list, ps.`},
+	{"ls", "fcsbx ls [-q]", "list sandboxes", `-q prints names only. Aliases: list, ps.`},
+	{"inspect", "fcsbx inspect NAME...", "show sandbox details (JSON)",
+		`Configuration, runtime (pid, tap, IP) and state. Environment values are masked.`},
+	{"port", "fcsbx port publish|unpublish NAME SPEC... | fcsbx port ls [NAME]", "manage published ports",
+		`SPEC: [[HOST_IP:]HOST_PORT:]GUEST_PORT[/tcp] (host IP default 127.0.0.1).
+Applied immediately to a running sandbox, saved for the next start otherwise.
+unpublish matches on HOST_IP:HOST_PORT.
+
+Example: fcsbx port publish claude-app 8080:3000`},
+	{"cp", "fcsbx cp NAME:PATH HOSTPATH | fcsbx cp HOSTPATH NAME:PATH", "copy files to/from a sandbox",
+		`Recursive copy (scp). Relative guest paths are relative to the workspace.
+Starts the sandbox if needed.`},
+	{"fetch", "fcsbx fetch NAME...", "get the branches of a --clone sandbox",
+		`Fetches every branch of the guest clone into refs/remotes/fcsbx-NAME/* of the
+host repository (host hooks disabled). Review, then merge:
+  git log -p HEAD..fcsbx-NAME/main && git merge fcsbx-NAME/main`},
+	{"prune", "fcsbx prune [-f]", "remove all stopped sandboxes",
+		`Asks for confirmation unless -f. Workspaces are never touched; unfetched commits
+of --clone sandboxes are lost.`},
+	{"df", "fcsbx df", "disk usage of templates and sandboxes",
+		`USED is the space really allocated (images and writable layers are sparse).`},
+	{"completion", "fcsbx completion bash|zsh", "print a shell completion script",
+		`bash: eval "$(fcsbx completion bash)"   (add it to ~/.bashrc)
+zsh:  eval "$(fcsbx completion zsh)"    (add it to ~/.zshrc)`},
 	{"shell", "fcsbx shell NAME [COMMAND...]", "shell or command inside a sandbox",
 		`Starts the sandbox if needed, then opens a login shell in the workspace, or runs
 COMMAND (words joined and interpreted by the guest shell, like ssh). Alias: exec.

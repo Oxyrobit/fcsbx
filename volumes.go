@@ -113,7 +113,10 @@ func validateVolumes(vols []Volume, ws string) error {
 
 // gitRoots: every host directory the guest can write to (workspace + rw volumes).
 func (s *Sandbox) gitRoots() []string {
-	roots := []string{s.Workspace}
+	var roots []string
+	if !s.Clone { // clone mode: the workspace is shared read-only
+		roots = append(roots, s.Workspace)
+	}
 	for _, v := range s.Volumes {
 		if v.RW {
 			roots = append(roots, v.Host)
