@@ -127,6 +127,7 @@ var nameRe = regexp.MustCompile(`[^a-z0-9-]+`)
 
 func cmdRun(args []string, attach bool) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	fs.Usage = flagUsage(map[bool]string{true: "run", false: "create"}[attach])
 	name := fs.String("name", "", "sandbox name")
 	tpl := fs.String("template", "claude", "template")
 	cpus := fs.Int("cpus", 4, "vCPUs")
@@ -277,7 +278,7 @@ func startSandbox(name string) error {
 	if !sb.running() {
 		// a .git that appeared while the guest ran may carry host-executed hooks
 		if warnNewGit(sb) {
-			return fmt.Errorf("refus de démarrer tant que les nouveaux .git ne sont pas validés")
+			return fmt.Errorf("refusing to start: new .git in the workspace (fcsbx check NAME)")
 		}
 		self, _ := os.Executable()
 		logf, err := os.OpenFile(sb.path("supervisor.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)

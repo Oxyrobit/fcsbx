@@ -29,6 +29,7 @@ func cmdTemplate(args []string) error {
 	switch args[0] {
 	case "build":
 		fs := flag.NewFlagSet("template build", flag.ExitOnError)
+		fs.Usage = flagUsage("template")
 		name := fs.String("name", "claude", "template name")
 		dir := fs.String("dir", "", "build context with a Dockerfile (default: embedded claude template)")
 		fs.Parse(args[1:])

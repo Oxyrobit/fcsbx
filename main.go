@@ -15,40 +15,17 @@ import (
 //go:embed assets
 var assets embed.FS
 
-const usage = `fcsbx - microVM sandboxes for Claude Code (Cloud Hypervisor)
-
-Usage:
-  sudo fcsbx setup [--taps N] [--user U] [--install]   one-time host network setup (root)
-  fcsbx doctor                                         check prerequisites
-  fcsbx template build [--name N] [--dir D]            build rootfs from Dockerfile (default: embedded claude)
-  fcsbx template ls | prune
-
-  fcsbx run [opts] [DIR] [-- CLAUDE_ARGS...]           create/start sandbox for DIR and attach Claude
-  fcsbx create [opts] [DIR]                            create only
-  fcsbx start NAME | stop NAME | rm [-f] NAME...
-  fcsbx ls
-  fcsbx shell NAME [CMD...]                            ssh into sandbox (bash or command)
-  fcsbx logs [--serial|--supervisor] NAME              proxy log (allow/deny) by default
-  fcsbx check [--accept] NAME                          report .git created in the workspace by the guest
-
-Options for run/create:
-  --name N        sandbox name (default claude-<dirname>)
-  --template T    template (default claude)
-  --cpus N        vCPUs (default 4)
-  --memory MiB    RAM in MiB (default 4096)
-  --disk GiB      writable layer size (default 20)
-  --allow DOMAIN  extra allowed egress domain (repeatable, *.example.com ok)
-  --shell         attach bash instead of claude (run only)
-  --git-rw        let the guest write .git (off: every .git is read-only for the guest,
-                  since hooks/config there are executed by the HOST)
-`
-
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprint(os.Stderr, usage)
+		printUsage(os.Stderr)
 		os.Exit(2)
 	}
 	cmd, args := os.Args[1], os.Args[2:]
+	// `fcsbx CMD --help` (only as first argument: later ones belong to the command,
+	// e.g. `fcsbx shell NAME ls --help` or `fcsbx run -- --help`)
+	if len(args) > 0 && isHelpFlag(args[0]) && printCmdHelp(os.Stdout, cmd) {
+		return
+	}
 	var err error
 	switch cmd {
 	case "setup":
@@ -79,10 +56,19 @@ func main() {
 		err = vfsHelper(args)
 	case "_supervise":
 		err = supervise(args[0])
+	case "version", "--version", "-v":
+		fmt.Println("fcsbx", version)
 	case "-h", "--help", "help":
-		fmt.Print(usage)
+		if len(args) > 0 {
+			if !printCmdHelp(os.Stdout, args[0]) {
+				err = fmt.Errorf("unknown command %q", args[0])
+			}
+		} else {
+			printUsage(os.Stdout)
+		}
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", cmd, usage)
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", cmd)
+		printUsage(os.Stderr)
 		os.Exit(2)
 	}
 	if err != nil {

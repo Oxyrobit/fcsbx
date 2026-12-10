@@ -4,10 +4,11 @@ KERNEL_RELEASE ?= ch-release-v7.2.8-20261209
 VIRTIOFSD_TAG  ?= v1.15.0
 DATA           ?= $(HOME)/.local/share/fcsbx
 GH             := https://github.com/cloud-hypervisor
+VERSION        ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 
 .PHONY: build install deps template
 build:
-	go vet ./... && go build -o bin/fcsbx .
+	go vet ./... && go build -ldflags "-X main.version=$(VERSION)" -o bin/fcsbx .
 
 # mv over the old binary: running supervisors keep their inode (no "text file busy")
 install: build

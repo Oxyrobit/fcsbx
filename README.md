@@ -1,83 +1,308 @@
 # fcsbx — microVM sandboxes for Claude Code
 
-A `docker sandbox` / `sbx`-like workflow on **Cloud Hypervisor** microVMs, rootless at runtime.
+`fcsbx` runs [Claude Code](https://claude.com/claude-code) inside disposable **microVMs** on
+[Cloud Hypervisor](https://www.cloudhypervisor.org/), with a workflow close to Docker Sandboxes
+(`docker sandbox` / `sbx`):
 
+```console
+$ cd ~/src/myproject
+$ fcsbx run
+created claude-myproject (workspace /home/me/src/myproject)
+starting claude-myproject.. ready in 1.5s (10.213.0.2)
+# → Claude Code starts inside the VM (bypassPermissions), in /home/me/src/myproject
 ```
-cd ~/projects/foo
-fcsbx run                        # create + boot (~2.5 s) a microVM for this dir, attach Claude (bypassPermissions)
-fcsbx run --shell                # bash instead
-fcsbx run -- -p "fix the tests"  # args after -- go to claude
-fcsbx ls | start NAME | stop NAME | rm -f NAME | shell NAME [CMD] | logs [--serial] NAME
+
+- **Real VM isolation** (KVM): Claude runs with `bypassPermissions` inside its own kernel, not in a container.
+- **Live workspace**: the project directory is shared with virtio-fs at the **same absolute path**.
+- **Credentials never enter the VM**: a host proxy injects your Anthropic credential into API calls.
+- **Egress allowlist**: the guest has no route to the internet, only to a host proxy that filters by domain.
+- **Rootless at runtime**: root is needed once (`fcsbx setup`); VMs, virtiofsd and proxies run as you.
+- **Fast**: ~1.5 s from `fcsbx start` to a usable shell; sandboxes are persistent until `fcsbx rm`.
+
+> Status: experimental, single-host, x86_64 Linux. Tested on Debian 12 under WSL2 (nested KVM).
+
+---
+
+## Table of contents
+
+- [Prerequisites](#prerequisites)
+- [Installation](#installation)
+- [Credentials](#credentials)
+- [Commands](#commands)
+- [Network policy](#network-policy)
+- [Templates](#templates)
+- [Security model](#security-model)
+- [How it works](#how-it-works)
+- [Troubleshooting](#troubleshooting)
+- [Limitations](#limitations)
+
+---
+
+## Prerequisites
+
+### Host
+
+| Requirement | Why | Check |
+|---|---|---|
+| Linux **x86_64** with **KVM** | Cloud Hypervisor needs hardware virtualization (nested virtualization works, e.g. WSL2) | `ls -l /dev/kvm` |
+| Read/write access to `/dev/kvm` | run VMs as your user | `id` shows group `kvm`, or `setfacl -m u:$USER:rw /dev/kvm` |
+| **Unprivileged user namespaces** | virtiofsd sandbox + read-only `.git` guard | `unshare -Ur true` must succeed. Ubuntu ≥ 23.10 restricts them via AppArmor (`kernel.apparmor_restrict_unprivileged_userns`) |
+| `sudo` (once) | create the tap interfaces and nftables rules | |
+| `iproute2`, `nftables` | used by `fcsbx setup` | `ip -V`, `nft -v` |
+| `e2fsprogs` (`mkfs.ext4`) | per-sandbox writable disk | `mkfs.ext4 -V` |
+| `openssh-client` (`ssh`, `ssh-keygen`) | attach to the guest | |
+| **Docker** (user in group `docker`) | build templates (Dockerfile → rootfs) and build virtiofsd | `docker info` |
+| **Go ≥ 1.22**, `make`, `git`, `curl` | build `fcsbx`, fetch dependencies | `go version` |
+| **Claude Code** installed on the host | its binary is copied into the template | `claude --version` |
+| An Anthropic credential | see [Credentials](#credentials) | `fcsbx doctor` |
+| systemd (optional) | `setup --install` recreates the network at boot | |
+
+Disk: ~1.5 GB per template image, plus the writable layer of each sandbox (sparse, grows with use).
+
+### Downloaded by `make deps`
+
+| Component | Version | Source |
+|---|---|---|
+| `cloud-hypervisor`, `ch-remote` (static) | v55.0 | GitHub releases of cloud-hypervisor |
+| Guest kernel `vmlinux` (virtio-fs, virtio-net, ext4, overlayfs) | ch-release-v7.2.8 | GitHub releases of cloud-hypervisor/linux |
+| `virtiofsd` (no binary release: built in a `rust:1-bookworm` container) | v1.15.0 | gitlab.com/virtio-fs/virtiofsd |
+
+Override versions with `make deps CH_VERSION=... KERNEL_RELEASE=... VIRTIOFSD_TAG=...`.
+
+---
+
+## Installation
+
+```bash
+git clone https://github.com/Oxyrobit/fcsbx.git && cd fcsbx
+
+make deps        # cloud-hypervisor, guest kernel, virtiofsd -> ~/.local/share/fcsbx
+make install     # builds fcsbx -> ~/.local/bin/fcsbx  (make sure ~/.local/bin is in PATH)
+
+# once, as root: taps fcsbx0..15 owned by you + nftables rules (+ boot unit)
+sudo ~/.local/bin/fcsbx setup --user "$USER" --install
+
+fcsbx template build   # Docker build of the default "claude" template (~1-2 min)
+fcsbx doctor           # everything should be "ok"
 ```
 
-## Mapping to Docker Sandboxes
+`setup` must be re-run after a reboot unless `--install` was used. Under WSL2, `--install`
+needs systemd enabled in `/etc/wsl.conf`.
 
-| sbx | fcsbx |
+To upgrade Claude Code inside the sandboxes: upgrade it on the host, then `fcsbx template build`.
+New sandboxes use the new image; existing ones keep theirs until recreated.
+
+---
+
+## Credentials
+
+The guest is configured with `ANTHROPIC_BASE_URL=http://fcsbx-host:8080` and a placeholder key.
+The host proxy removes whatever authentication the guest sends and injects the real credential,
+taken from the first source found:
+
+1. `ANTHROPIC_API_KEY` in the environment of the `fcsbx start`/`run` command
+2. `CLAUDE_CODE_OAUTH_TOKEN` in the environment
+3. `~/.config/fcsbx/credentials` (recommended for subscriptions):
+   ```bash
+   claude setup-token          # on the host, prints a long-lived token
+   install -m600 /dev/null ~/.config/fcsbx/credentials
+   echo 'CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-...' >> ~/.config/fcsbx/credentials
+   # or: ANTHROPIC_API_KEY=sk-ant-api03-...
+   ```
+4. The host's Claude Code login (`~/.claude/.credentials.json`): short-lived access token,
+   only valid while the host `claude` keeps refreshing it.
+
+The credential is read on every request, so it can be changed without restarting sandboxes.
+
+---
+
+## Commands
+
+Every command has detailed help: `fcsbx help COMMAND` or `fcsbx COMMAND --help`.
+
+| Command | Description |
 |---|---|
-| microVM per sandbox | Cloud Hypervisor v55, one VM per sandbox, no root |
-| workspace at same path | virtio-fs (virtiofsd `--sandbox namespace`), live, same absolute path, files owned by you |
-| templates | Dockerfile → `docker export` → read-only ext4 (`fcsbx template build [--name N --dir D]`), versioned, pinned per sandbox |
-| persistent sandbox | per-sandbox sparse ext4 overlay upper layer, survives stop/start |
-| network policy | guest reaches only its own host proxy (nftables). Domain allowlist `~/.config/fcsbx/allowlist` (+ `--allow`). No DNS in guest. Non-public IPs refused even for allowed names |
-| credential injection | Claude talks to `http://<gw>:8080`; host proxy replaces the guest placeholder with the real credential. Token never enters the VM |
+| `sudo fcsbx setup [--taps N] [--user U] [--install]` | One-time host network setup (taps + nftables). `--taps` = max concurrent sandboxes (default 16) |
+| `fcsbx doctor` | Check all prerequisites |
+| `fcsbx template build [--name N] [--dir D]` | Build a template from a Dockerfile (default: embedded `claude`) |
+| `fcsbx template ls` / `prune` | List template images / delete unused ones |
+| `fcsbx run [OPTIONS] [DIR] [-- ARGS]` | Create + start the sandbox for `DIR` (default `.`) and launch Claude in it |
+| `fcsbx create [OPTIONS] [DIR]` | Create only |
+| `fcsbx start NAME...` | Boot |
+| `fcsbx stop NAME...` | Clean shutdown |
+| `fcsbx rm [-f] NAME...` | Delete the sandbox (never the workspace) |
+| `fcsbx ls` | List sandboxes, state, IP, workspace |
+| `fcsbx shell NAME [CMD...]` | Login shell, or run a command, in the workspace inside the VM |
+| `fcsbx logs [--serial\|--supervisor] NAME` | Egress/API proxy log (default), guest console, or host-side log |
+| `fcsbx check [--accept] NAME...` | Report `.git` created by the guest (see [Security model](#security-model)) |
+| `fcsbx version` / `help` | |
 
-Credential source (first found): `$ANTHROPIC_API_KEY`, `$CLAUDE_CODE_OAUTH_TOKEN`,
-`~/.config/fcsbx/credentials` (`CLAUDE_CODE_OAUTH_TOKEN=...` from `claude setup-token`, chmod 600),
-then the host login `~/.claude/.credentials.json` (short-lived, valid while the host claude refreshes it).
+Options of `run` / `create`:
+
+| Option | Default | |
+|---|---|---|
+| `--name NAME` | `claude-<dirname>` | sandbox name |
+| `--template T` | `claude` | template |
+| `--cpus N` | 4 | vCPUs |
+| `--memory MIB` | 4096 | RAM |
+| `--disk GIB` | 20 | writable layer (sparse) |
+| `--allow DOMAIN` | | extra egress domain, repeatable, `*.example.com` for subdomains |
+| `--git-rw` | off | let the guest write `.git` (**dangerous**, see below) |
+| `--shell` | off | (`run`) attach bash instead of Claude |
+
+Examples:
+
+```bash
+fcsbx run                                    # current directory, interactive Claude
+fcsbx run ~/src/api --cpus 8 --memory 8192   # bigger VM
+fcsbx run --allow registry.terraform.io      # one more allowed domain for this sandbox
+fcsbx run -- -p "run the tests and fix them" # non-interactive Claude
+fcsbx run --shell                            # bash in the VM
+fcsbx shell claude-api 'sudo apt-get install -y postgresql-client'
+fcsbx logs claude-api | grep DENY            # what did the sandbox try to reach?
+fcsbx stop claude-api && fcsbx rm claude-api
+```
+
+Inside the VM: user `agent` (uid 1000, passwordless `sudo`), Ubuntu 24.04, systemd, your project at
+the same path as on the host. Everything outside the workspace (installed packages, `~agent`) persists
+across `stop`/`start` and is discarded by `rm`.
+
+---
+
+## Network policy
+
+- The guest has **no route** to the internet and **no DNS**. nftables only lets it reach its own
+  gateway on two ports:
+  - `3128`: HTTP/HTTPS forward proxy (`HTTPS_PROXY` is preset, also for apt). `CONNECT` only to ports
+    80/443, only to allowlisted domains.
+  - `8080`: Anthropic API reverse proxy with credential injection.
+- Allowlist: `~/.config/fcsbx/allowlist` (created with defaults on first use: GitHub, GitLab, npm,
+  PyPI, Go proxy, crates.io, RubyGems, Maven Central, Ubuntu/Debian mirrors). One domain per line,
+  `*.domain` matches subdomains. Re-read on every request. Per-sandbox additions: `--allow`.
+- The proxy refuses destinations resolving to loopback, private, link-local or multicast addresses,
+  even for allowlisted names.
+- Sandboxes cannot reach each other nor other sandboxes' proxies.
+- `fcsbx logs NAME` shows every `ALLOW` / `DENY` / `API` request.
+
+Tools that ignore `HTTPS_PROXY` have no network, by design.
+
+---
+
+## Templates
+
+A template is a Dockerfile; `fcsbx template build` builds it with Docker, exports the filesystem and
+turns it into a read-only ext4 image shared by all sandboxes of that template.
+
+```bash
+mkdir mytpl && cd mytpl
+cat > Dockerfile <<'EOF'
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      systemd systemd-sysv dbus openssh-server iproute2 ca-certificates curl git sudo \
+      golang-go postgresql-client && rm -rf /var/lib/apt/lists/*
+RUN userdel -r ubuntu; useradd -m -u 1000 -s /bin/bash agent \
+ && echo 'agent ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/agent \
+ && systemctl enable systemd-networkd ssh && mkdir -p /run/fcsbx-up
+COPY claude /usr/local/bin/claude
+EOF
+fcsbx template build --name go --dir .
+fcsbx run --template go
+```
+
+Requirements for a custom template: systemd, sshd, systemd-networkd, user `agent` with uid 1000,
+an empty `/run/fcsbx-up` directory. `fcsbx-init` is injected automatically and the host `claude`
+binary is copied into the build context as `claude`. Use `assets/claude/` as a reference
+(settings, SSH host key generation, `CLAUDE.md` for the guest).
+
+Images are versioned (`rootfs-<timestamp>.ext4`); each sandbox stays pinned to the image it was
+created with. `fcsbx template prune` removes images no sandbox uses.
+
+---
 
 ## Security model
 
-The VM boundary (Cloud Hypervisor + KVM) isolates the guest from the host, but the **workspace is
-shared read-write**: anything the host later *executes* from it is a guest→host channel.
+The VM boundary (KVM + Cloud Hypervisor, with seccomp) isolates the guest from the host. The weak
+point of any live-shared workspace is different: **anything the host later executes from the
+workspace is a guest → host channel**.
 
-- **`.git` is read-only for the guest** (default). Before virtiofsd starts, every `.git` in the
-  workspace is bind-mounted read-only in a private user+mount namespace (`fcsbx _vfs`), so the host
-  kernel enforces it — root in the guest cannot bypass it (umount/remount inside the guest have no
-  effect on the host mount). Hooks, `core.fsmonitor`, `core.pager`, aliases and filters in `.git` are
-  executed by host git and never appear in `git diff`. Opt out per sandbox with `--git-rw`.
-- **New `.git` created by the guest** (e.g. `sub/.git` with hooks) cannot be pre-protected: it is
-  reported on `stop`, blocks `start`, and is shown by `fcsbx check NAME`. Inspect it, then
-  `fcsbx check --accept NAME` (it becomes read-only on next boot).
+- **`.git` is read-only for the guest** (default). Git hooks, `core.fsmonitor`, `core.pager`, aliases
+  and filters in `.git` are executed by git on the host and never appear in `git diff`. Before
+  virtiofsd starts, every `.git` in the workspace is bind-mounted read-only in a private user+mount
+  namespace: the host kernel enforces it, root inside the guest cannot bypass it. `git status`,
+  `log` and `diff` work in the guest; commits are done on the host after review. `--git-rw` disables
+  this.
+- **A new `.git` created by the guest** (e.g. `sub/.git` with a hook) cannot be protected in
+  advance. It is reported by `fcsbx stop`, makes `fcsbx start` refuse to boot, and is listed by
+  `fcsbx check`. Inspect it, then `fcsbx check --accept NAME`.
 - **Everything else in the workspace is untrusted input for the host**: `Makefile`, `package.json`
-  scripts, `go.mod` toolchain lines, `.envrc`, `.vscode/`, test files... These do show in `git diff`:
-  review the diff before running build/test/install commands on the host.
-- Credential proxy: the guest can use your Anthropic credential *through* the proxy (it cannot read it).
-  Egress allowlist does not prevent exfiltration to allowed domains (e.g. github.com).
+  scripts, test files, `go.mod` toolchain lines, `.envrc`, `.vscode/`... These do show in `git diff`:
+  **review the diff before running builds, tests or installs on the host.**
+- `fcsbx` refuses to share `/`, your home directory or any parent of it, `~/.ssh`, `~/.claude`, and
+  its own state/config directories.
+- The guest can *use* your Anthropic credential through the proxy (that is the point), but cannot
+  read it.
+- The allowlist limits where data can go, not what is sent: exfiltration to an allowed domain
+  (e.g. a GitHub gist) remains possible.
 
-## Install
+Found an escape? Please open an issue (or a private security advisory on GitHub).
+
+---
+
+## How it works
 
 ```
-make deps install template
-sudo ~/.local/bin/fcsbx setup --taps 16 --user $USER --install   # once: taps + nftables + boot unit
-fcsbx doctor
+host                                                         guest (microVM)
+────                                                         ───────────────
+fcsbx run ──► fcsbx _supervise NAME (detached, one per VM)
+                ├─ proxies on 10.213.N.1:3128 / :8080  ◄──── HTTPS_PROXY / ANTHROPIC_BASE_URL
+                ├─ fcsbx _vfs (userns+mntns, .git ro)
+                │    └─ virtiofsd --sandbox namespace  ◄──── virtio-fs "ws" → same path
+                └─ cloud-hypervisor
+                     ├─ vda: templates/T/rootfs-*.ext4 (ro, shared)  ┐ overlayfs = /
+                     ├─ vdb: sandboxes/NAME/upper.ext4 (rw)          ┘ (fcsbx-init)
+                     └─ net: tap fcsbxN (owned by you)  ─────────────► eth0 10.213.N.2
+fcsbx shell/run ── ssh (per-sandbox key) ──────────────────────────► sshd, user agent
 ```
 
-`setup --install` copies the binary to `/usr/local/libexec/fcsbx-net` (root-owned) for `fcsbx-net.service`;
-re-run it after changing setup code.
+- `fcsbx-init` (PID 1 shim) mounts the overlay, writes hostname, network, SSH key and proxy settings
+  from the kernel command line, then `pivot_root`s and execs systemd.
+- The supervisor holds a lock on the sandbox and on its tap (taps are "sticky" per sandbox);
+  `fcsbx stop` sends it SIGTERM → `systemctl poweroff` over ssh → ACPI power button → kill.
 
-## Layout
+State:
 
 ```
 ~/.local/share/fcsbx/
-  bin/{cloud-hypervisor,virtiofsd,ch-remote}  vmlinux
-  templates/<name>/rootfs-<ts>.ext4  current -> ...
-  sandboxes/<name>/{sandbox.json,upper.ext4,id_ed25519,run.json,serial.log,proxy.log,supervisor.log}
-~/.config/fcsbx/{allowlist,credentials}
+  bin/{cloud-hypervisor,ch-remote,virtiofsd}   vmlinux
+  templates/<name>/rootfs-<timestamp>.ext4     templates/<name>/current -> ...
+  sandboxes/<name>/sandbox.json upper.ext4 id_ed25519 run.json
+                   proxy.log serial.log supervisor.log
+~/.config/fcsbx/allowlist  credentials
 ```
 
-Network: tap `fcsbxN`, host `10.213.N.1`, guest `10.213.N.2`; proxy `:3128` (CONNECT 80/443 + http, allowlist), API `:8080`.
+Environment overrides: `FCSBX_CH`, `FCSBX_VIRTIOFSD`, `FCSBX_KERNEL`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`.
 
-Each running sandbox = one detached `fcsbx _supervise` process (holds `run.lock` + a tap lock) owning
-virtiofsd, cloud-hypervisor and the two proxies. `stop` = SIGTERM → ssh poweroff → ACPI → kill.
+---
 
-## Guest
+## Troubleshooting
 
-`/sbin/fcsbx-init` (PID 1 shim): overlay(vda ro + vdb rw) → hostname / network / ssh key / proxy env from the
-kernel cmdline → `pivot_root` → systemd. User `agent` (uid 1000, passwordless sudo), sshd with per-sandbox key.
+| Symptom | Fix |
+|---|---|
+| `no fcsbx* taps` | `sudo ~/.local/bin/fcsbx setup --user $USER` (taps are lost on reboot without `--install`) |
+| `all N taps busy` | stop a sandbox or re-run setup with a larger `--taps` |
+| `timeout waiting for guest ssh` | `fcsbx logs --serial NAME`, `fcsbx logs --supervisor NAME` |
+| `virtiofsd: ... operation not permitted` | unprivileged user namespaces are disabled (see prerequisites) |
+| Claude: `API Error: 401` / `Please run /login` | no valid credential on the host: `fcsbx doctor`, see [Credentials](#credentials) |
+| `403 fcsbx: blocked by egress policy: <host>` | domain not allowlisted: edit `~/.config/fcsbx/allowlist` or `--allow` |
+| `refusing to start: new .git in the workspace` | a `.git` appeared in the workspace: inspect it, then `fcsbx check --accept NAME` |
+| `refusing to share ...` | the workspace is (or contains) a sensitive directory; use a project subdirectory |
 
-## Limits / TODO
+---
 
-- no snapshot/restore (vhost-user-fs is not snapshottable); cold boot ~2.5 s
-- workspace paths with spaces are refused (kernel cmdline)
-- tools ignoring `HTTPS_PROXY` have no network (by design)
-- no Docker-in-sandbox yet
+## Limitations
+
+- No snapshot/restore (vhost-user-fs devices cannot be snapshotted); cold boot ~1.5 s.
+- Workspace paths containing spaces or quotes are refused (passed on the kernel command line).
+- No Docker inside the sandbox yet; no GPU.
+- No per-sandbox CPU/IO quotas beyond the VM size.
+- Single host; no remote/cluster mode.

@@ -1,3 +1,3 @@
-module fcsbx
+module github.com/Oxyrobit/fcsbx
 
-go 1.26.6
+go 1.22

@@ -74,13 +74,13 @@ func warnNewGit(s *Sandbox) bool {
 	if len(added) == 0 {
 		return false
 	}
-	fmt.Fprintf(os.Stderr, "\n!!! fcsbx: %d .git apparu(s) dans le workspace de %s depuis le dernier démarrage :\n", len(added), s.Name)
+	fmt.Fprintf(os.Stderr, "\n!!! fcsbx: %d new .git in the workspace of %s since its last boot:\n", len(added), s.Name)
 	for _, p := range added {
 		fmt.Fprintln(os.Stderr, "    ", p)
 	}
-	fmt.Fprintln(os.Stderr, "!!! Créé(s) depuis la VM ou par toi ? Un .git peut contenir des hooks / core.fsmonitor")
-	fmt.Fprintln(os.Stderr, "!!! exécutés par l'HÔTE au prochain git. Inspecte (cat <.git>/config, ls <.git>/hooks)")
-	fmt.Fprintln(os.Stderr, "!!! avant toute commande git dans ces dossiers. `fcsbx check --accept NAME` pour valider.")
+	fmt.Fprintln(os.Stderr, "!!! Created by the guest or by you? A .git can carry hooks / core.fsmonitor executed")
+	fmt.Fprintln(os.Stderr, "!!! by the HOST at your next git command there. Inspect it (cat <.git>/config, ls <.git>/hooks)")
+	fmt.Fprintln(os.Stderr, "!!! before running git in those directories, then: fcsbx check --accept NAME")
 	return true
 }
 
@@ -100,7 +100,7 @@ func cmdCheck(args []string) error {
 			return err
 		}
 		if !warnNewGit(sb) {
-			fmt.Printf("%s: aucun nouveau .git (%d connu(s), protection %s)\n", n, len(sb.KnownGit), map[bool]string{true: "désactivée (--git-rw)", false: "lecture seule"}[sb.GitRW])
+			fmt.Printf("%s: no new .git (%d known, guard: %s)\n", n, len(sb.KnownGit), map[bool]string{true: "disabled (--git-rw)", false: "read-only"}[sb.GitRW])
 			return nil
 		}
 		if accept {
@@ -109,10 +109,10 @@ func cmdCheck(args []string) error {
 				return err
 			}
 			sb.KnownGit = cur
-			fmt.Println("accepté; protégé(s) en lecture seule au prochain démarrage")
+			fmt.Println("accepted: read-only for the guest from the next boot")
 			return writeJSON(sb.path("sandbox.json"), sb)
 		}
-		return fmt.Errorf("nouveau(x) .git non validé(s)")
+		return fmt.Errorf("new .git not accepted yet")
 	})
 }
 

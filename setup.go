@@ -30,6 +30,7 @@ func guestIP(i int) string { return fmt.Sprintf("10.213.%d.2", i) }
 // the sandbox's own proxy ports on the host. Idempotent.
 func cmdSetup(args []string) error {
 	fs := flag.NewFlagSet("setup", flag.ExitOnError)
+	fs.Usage = flagUsage("setup")
 	n := fs.Int("taps", 16, "number of taps (max concurrent sandboxes)")
 	u := fs.String("user", os.Getenv("SUDO_USER"), "owner of the taps")
 	install := fs.Bool("install", false, "install a systemd unit re-running setup at boot")
