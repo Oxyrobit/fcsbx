@@ -17,7 +17,7 @@ starting claude-myproject.. ready in 1.5s (10.213.0.2)
 - **Credentials never enter the VM**: a host proxy injects your Anthropic credential into API calls.
 - **Egress allowlist**: the guest has no route to the internet, only to a host proxy that filters by domain.
 - **Rootless at runtime**: root is needed once (`fcsbx setup`); VMs, virtiofsd and proxies run as you.
-- **Fast**: ~1.5 s from `fcsbx start` to a usable shell; sandboxes are persistent until `fcsbx rm`.
+- **Fast**: ~1.5–3 s from `fcsbx start` to a usable shell (host-dependent); sandboxes are persistent until `fcsbx rm`.
 
 > Status: experimental, single-host, x86_64 Linux. Tested on Debian 12 under WSL2 (nested KVM).
 
@@ -337,7 +337,7 @@ Environment overrides: `FCSBX_CH`, `FCSBX_VIRTIOFSD`, `FCSBX_KERNEL`, `XDG_DATA_
 
 ## Limitations
 
-- No snapshot/restore (vhost-user-fs devices cannot be snapshotted); cold boot ~1.5 s.
+- No snapshot/restore (vhost-user-fs devices cannot be snapshotted); cold boot ~1.5–3 s.
 - Workspace paths containing spaces or quotes are refused (passed on the kernel command line).
 - Volumes: directories only, fixed at creation; each one adds a virtiofsd process and ~0.5 s of boot.
 - No Docker inside the sandbox yet; no GPU.
