@@ -21,7 +21,8 @@ R=/run/fcsbx-up/root
 IP=$(arg ip); GW=$(arg gw); WS=$(arg ws); KEY=$(arg key); NAME=$(arg name)
 
 echo "${NAME:-fcsbx}" > $R/etc/hostname
-printf "127.0.0.1 localhost\n127.0.1.1 %s\n" "${NAME:-fcsbx}" > $R/etc/hosts
+# fcsbx-host = host side of the tap; stable name because the tap (and GW) can change between boots
+printf "127.0.0.1 localhost\n127.0.1.1 %s\n%s fcsbx-host\n" "${NAME:-fcsbx}" "$GW" > $R/etc/hosts
 mkdir -p $R/etc/systemd/network
 cat > $R/etc/systemd/network/10-eth0.network <<NET
 [Match]
@@ -43,18 +44,29 @@ chown -R 1000:1000 $H/.ssh
 cat > $R/etc/profile.d/fcsbx.sh <<ENV
 export HTTP_PROXY=http://$GW:3128 HTTPS_PROXY=http://$GW:3128
 export http_proxy=http://$GW:3128 https_proxy=http://$GW:3128
-export NO_PROXY=$GW no_proxy=$GW
+export NO_PROXY=$GW,fcsbx-host no_proxy=$GW,fcsbx-host
 export FCSBX_WORKSPACE='$WS'
 ENV
 mkdir -p $R/etc/apt/apt.conf.d
 echo "Acquire::http::Proxy \"http://$GW:3128\"; Acquire::https::Proxy \"http://$GW:3128\";" > $R/etc/apt/apt.conf.d/90fcsbx-proxy
-sed -i "s#@GW@#$GW#g" $H/.claude/settings.json 2>/dev/null || true
+# settings.json lives in the persistent upper layer: restore it if lost/emptied,
+# then re-point the API URL at every boot
+S=$H/.claude/settings.json
+if [ ! -s "$S" ] && [ -s /etc/fcsbx/claude-settings.json ]; then
+  cp /etc/fcsbx/claude-settings.json "$S"; chown 1000:1000 "$S"
+fi
+sed -i -E "s#(\"ANTHROPIC_BASE_URL\": *\")http://[^\"]*#\1http://fcsbx-host:8080#" $H/.claude/settings.json 2>/dev/null || true
 
 # workspace: virtio-fs tag "ws" mounted at the same absolute path as on host
 if [ -n "$WS" ]; then
   mkdir -p "$R$WS"
   echo "ws $WS virtiofs defaults,noatime 0 0" >> $R/etc/fstab
 fi
+
+# settings.json is edited in place (not regenerated each boot): fsync it, the
+# upper fs stays busy under the overlay root and is never cleanly unmounted.
+# (no global sync: it would wait for ext4lazyinit on the fresh upper disk)
+sync "$S" 2>/dev/null || true
 
 cd $R
 mkdir -p $R/run/fcsbx-oldroot

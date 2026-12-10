@@ -23,6 +23,7 @@ COPY ssh-hostkeys.service /etc/systemd/system/
 RUN systemctl enable ssh-hostkeys.service
 COPY claude /usr/local/bin/claude
 COPY --chown=1000:1000 claude-settings.json /home/agent/.claude/settings.json
+COPY claude-settings.json /etc/fcsbx/claude-settings.json
 COPY --chown=1000:1000 CLAUDE.md /home/agent/.claude/CLAUDE.md
 RUN echo '{"hasCompletedOnboarding":true,"bypassPermissionsModeAccepted":true}' > /home/agent/.claude.json \
  && chown 1000:1000 /home/agent/.claude.json

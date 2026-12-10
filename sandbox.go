@@ -33,6 +33,7 @@ type Sandbox struct {
 	Allow     []string  `json:"allow,omitempty"`
 	GitRW     bool      `json:"git_rw,omitempty"`    // disable read-only .git guard
 	KnownGit  []string  `json:"known_git,omitempty"` // .git entries accepted by the user
+	LastTap   *int      `json:"last_tap,omitempty"`  // preferred tap: keeps the guest gateway stable
 	Created   time.Time `json:"created"`
 }
 
@@ -497,7 +498,13 @@ func supervise(name string) error {
 		return fmt.Errorf("no %s* taps: run `sudo fcsbx setup`", tapPrefix)
 	}
 	tap := -1
+	if sb.LastTap != nil { // sticky: try the previous tap first
+		taps = append([]int{*sb.LastTap}, taps...)
+	}
 	for _, i := range taps {
+		if _, err := os.Stat("/sys/class/net/" + tapName(i)); err != nil {
+			continue
+		}
 		os.MkdirAll(filepath.Join(dataDir(), "locks"), 0700)
 		if f, ok := flockNB(filepath.Join(dataDir(), "locks", tapName(i)+".lock")); ok {
 			defer f.Close()
@@ -509,6 +516,12 @@ func supervise(name string) error {
 		return fmt.Errorf("all %d taps busy (sudo fcsbx setup --taps N)", len(taps))
 	}
 	rt := &Runtime{PID: os.Getpid(), Tap: tap, GuestIP: guestIP(tap), HostIP: hostIP(tap)}
+	if sb.LastTap == nil || *sb.LastTap != tap {
+		sb.LastTap = &tap
+		if err := writeJSON(sb.path("sandbox.json"), sb); err != nil {
+			return err
+		}
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -126,10 +126,6 @@ func startProxies(ctx context.Context, hostIP string, sb *Sandbox, w io.Writer) 
 	lg := &proxyLog{w: w}
 	pol := &Policy{extra: sb.Allow}
 
-	fwd := &http.Server{Handler: http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		forwardProxy(rw, r, pol, lg)
-	}), ReadHeaderTimeout: 30 * time.Second}
-
 	target, _ := url.Parse("https://api.anthropic.com")
 	rp := &httputil.ReverseProxy{
 		Transport:     outTransport,
@@ -150,6 +146,20 @@ func startProxies(ctx context.Context, hostIP string, sb *Sandbox, w io.Writer) 
 		},
 	}
 	api := &http.Server{Handler: rp, ReadHeaderTimeout: 30 * time.Second}
+
+	// a client ignoring NO_PROXY sends its API calls to the egress proxy as
+	// http://<own gw>:8080/...: serve them with the same credential proxy
+	self := net.JoinHostPort(hostIP, strconv.Itoa(apiPort))
+	fwd := &http.Server{Handler: http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect && r.URL.IsAbs() && r.URL.Scheme == "http" &&
+			(r.URL.Host == self || r.URL.Host == "fcsbx-host:"+strconv.Itoa(apiPort)) {
+			r.Header.Del("Proxy-Connection")
+			r.Header.Del("Proxy-Authorization")
+			rp.ServeHTTP(rw, r)
+			return
+		}
+		forwardProxy(rw, r, pol, lg)
+	}), ReadHeaderTimeout: 30 * time.Second}
 
 	var ls []net.Listener
 	for _, s := range []struct {
