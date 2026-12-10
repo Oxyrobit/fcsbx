@@ -35,6 +35,7 @@ starting claude-myproject.. ready in 1.5s (10.213.0.2)
 - [How it works](#how-it-works)
 - [Troubleshooting](#troubleshooting)
 - [Limitations](#limitations)
+- [License](#license)
 
 ---
 
@@ -306,3 +307,9 @@ Environment overrides: `FCSBX_CH`, `FCSBX_VIRTIOFSD`, `FCSBX_KERNEL`, `XDG_DATA_
 - No Docker inside the sandbox yet; no GPU.
 - No per-sandbox CPU/IO quotas beyond the VM size.
 - Single host; no remote/cluster mode.
+
+---
+
+## License
+
+[MIT](LICENSE) © 2026 Oxyrobit
