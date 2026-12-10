@@ -29,6 +29,7 @@ Usage:
   fcsbx ls
   fcsbx shell NAME [CMD...]                            ssh into sandbox (bash or command)
   fcsbx logs [--serial|--supervisor] NAME              proxy log (allow/deny) by default
+  fcsbx check [--accept] NAME                          report .git created in the workspace by the guest
 
 Options for run/create:
   --name N        sandbox name (default claude-<dirname>)
@@ -38,6 +39,8 @@ Options for run/create:
   --disk GiB      writable layer size (default 20)
   --allow DOMAIN  extra allowed egress domain (repeatable, *.example.com ok)
   --shell         attach bash instead of claude (run only)
+  --git-rw        let the guest write .git (off: every .git is read-only for the guest,
+                  since hooks/config there are executed by the HOST)
 `
 
 func main() {
@@ -70,6 +73,10 @@ func main() {
 		err = cmdShell(args)
 	case "logs":
 		err = cmdLogs(args)
+	case "check":
+		err = cmdCheck(args)
+	case "_vfs":
+		err = vfsHelper(args)
 	case "_supervise":
 		err = supervise(args[0])
 	case "-h", "--help", "help":

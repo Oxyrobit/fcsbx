@@ -31,6 +31,8 @@ type Sandbox struct {
 	MemMiB    int       `json:"mem_mib"`
 	DiskGiB   int       `json:"disk_gib"`
 	Allow     []string  `json:"allow,omitempty"`
+	GitRW     bool      `json:"git_rw,omitempty"`    // disable read-only .git guard
+	KnownGit  []string  `json:"known_git,omitempty"` // .git entries accepted by the user
 	Created   time.Time `json:"created"`
 }
 
@@ -130,6 +132,7 @@ func cmdRun(args []string, attach bool) error {
 	mem := fs.Int("memory", 4096, "RAM MiB")
 	disk := fs.Int("disk", 20, "writable layer GiB")
 	shell := fs.Bool("shell", false, "attach bash instead of claude")
+	gitRW := fs.Bool("git-rw", false, "let the guest write .git (hooks/config run on the host!)")
 	var allow multiFlag
 	fs.Var(&allow, "allow", "extra allowed domain")
 	fs.Parse(args)
@@ -167,7 +170,7 @@ func cmdRun(args []string, attach bool) error {
 
 	sb, err := loadSandbox(*name)
 	if err != nil {
-		if sb, err = createSandbox(*name, *tpl, ws, *cpus, *mem, *disk, allow); err != nil {
+		if sb, err = createSandbox(*name, *tpl, ws, *cpus, *mem, *disk, allow, *gitRW); err != nil {
 			return err
 		}
 		fmt.Printf("created %s (workspace %s)\n", sb.Name, ws)
@@ -210,7 +213,7 @@ func checkWorkspace(ws string) error {
 	return nil
 }
 
-func createSandbox(name, tpl, ws string, cpus, mem, disk int, allow []string) (*Sandbox, error) {
+func createSandbox(name, tpl, ws string, cpus, mem, disk int, allow []string, gitRW bool) (*Sandbox, error) {
 	if nameRe.MatchString(name) || name == "" {
 		return nil, fmt.Errorf("invalid name %q (a-z 0-9 -)", name)
 	}
@@ -219,7 +222,14 @@ func createSandbox(name, tpl, ws string, cpus, mem, disk int, allow []string) (*
 		return nil, err
 	}
 	sb := &Sandbox{Name: name, Template: tpl, Rootfs: rootfs, Workspace: ws, CPUs: cpus,
-		MemMiB: mem, DiskGiB: disk, Allow: allow, Created: time.Now()}
+		MemMiB: mem, DiskGiB: disk, Allow: allow, GitRW: gitRW, Created: time.Now()}
+	// .git present before the sandbox ever ran: trusted baseline
+	if sb.KnownGit, err = findGitPaths(ws); err != nil {
+		return nil, err
+	}
+	if gitRW {
+		fmt.Fprintln(os.Stderr, "fcsbx: WARNING --git-rw: the guest can plant git hooks/config that run on the host")
+	}
 	if err := os.MkdirAll(sb.dir(), 0700); err != nil {
 		return nil, err
 	}
@@ -264,6 +274,10 @@ func startSandbox(name string) error {
 		return err
 	}
 	if !sb.running() {
+		// a .git that appeared while the guest ran may carry host-executed hooks
+		if warnNewGit(sb) {
+			return fmt.Errorf("refus de démarrer tant que les nouveaux .git ne sont pas validés")
+		}
 		self, _ := os.Executable()
 		logf, err := os.OpenFile(sb.path("supervisor.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 		if err != nil {
@@ -328,6 +342,7 @@ func stopSandbox(name string) error {
 		return fmt.Errorf("still running (pid %d)", rt.PID)
 	}
 	fmt.Println("stopped", name)
+	warnNewGit(sb)
 	return nil
 }
 
@@ -522,11 +537,17 @@ func supervise(name string) error {
 	os.Remove(wsSock)
 	os.Remove(apiSock)
 
-	vfs := exec.Command(vfsBin, "--socket-path", wsSock, "--shared-dir", sb.Workspace,
+	var roPaths []string
+	if !sb.GitRW {
+		if roPaths, err = findGitPaths(sb.Workspace); err != nil {
+			return err
+		}
+	}
+	fmt.Printf("read-only .git guard: %d path(s)\n", len(roPaths))
+	vfs := virtiofsdCmd(vfsBin, []string{"--socket-path", wsSock, "--shared-dir", sb.Workspace,
 		"--sandbox", "namespace", "--cache", "auto", "--inode-file-handles=never",
-		"--xattr", "--log-level", "warn")
+		"--xattr", "--log-level", "warn"}, roPaths)
 	vfs.Stdout, vfs.Stderr = os.Stdout, os.Stderr
-	vfs.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	if err := vfs.Start(); err != nil {
 		return fmt.Errorf("virtiofsd: %w", err)
 	}

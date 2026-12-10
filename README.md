@@ -25,6 +25,25 @@ Credential source (first found): `$ANTHROPIC_API_KEY`, `$CLAUDE_CODE_OAUTH_TOKEN
 `~/.config/fcsbx/credentials` (`CLAUDE_CODE_OAUTH_TOKEN=...` from `claude setup-token`, chmod 600),
 then the host login `~/.claude/.credentials.json` (short-lived, valid while the host claude refreshes it).
 
+## Security model
+
+The VM boundary (Cloud Hypervisor + KVM) isolates the guest from the host, but the **workspace is
+shared read-write**: anything the host later *executes* from it is a guest→host channel.
+
+- **`.git` is read-only for the guest** (default). Before virtiofsd starts, every `.git` in the
+  workspace is bind-mounted read-only in a private user+mount namespace (`fcsbx _vfs`), so the host
+  kernel enforces it — root in the guest cannot bypass it (umount/remount inside the guest have no
+  effect on the host mount). Hooks, `core.fsmonitor`, `core.pager`, aliases and filters in `.git` are
+  executed by host git and never appear in `git diff`. Opt out per sandbox with `--git-rw`.
+- **New `.git` created by the guest** (e.g. `sub/.git` with hooks) cannot be pre-protected: it is
+  reported on `stop`, blocks `start`, and is shown by `fcsbx check NAME`. Inspect it, then
+  `fcsbx check --accept NAME` (it becomes read-only on next boot).
+- **Everything else in the workspace is untrusted input for the host**: `Makefile`, `package.json`
+  scripts, `go.mod` toolchain lines, `.envrc`, `.vscode/`, test files... These do show in `git diff`:
+  review the diff before running build/test/install commands on the host.
+- Credential proxy: the guest can use your Anthropic credential *through* the proxy (it cannot read it).
+  Egress allowlist does not prevent exfiltration to allowed domains (e.g. github.com).
+
 ## Install
 
 ```
