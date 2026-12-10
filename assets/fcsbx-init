@@ -1,0 +1,62 @@
+#!/bin/sh
+# fcsbx guest PID 1 shim: shared read-only base rootfs (/dev/vda) + per-sandbox
+# writable layer (/dev/vdb) via overlayfs, then per-sandbox config from the
+# kernel cmdline, then exec systemd.
+# cmdline: fcsbx.ip=A.B.C.D/30 fcsbx.gw=A.B.C.D fcsbx.ws=/abs/path
+#          fcsbx.key=<base64 ssh pubkey> fcsbx.name=<hostname>
+set -e
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc
+mount -t devtmpfs dev /dev 2>/dev/null || true
+
+arg() { tr ' ' '\n' < /proc/cmdline | sed -n "s/^fcsbx\.$1=//p" | tail -1; }
+
+mkdir -p /run/fcsbx-up
+mount -t ext4 -o noatime /dev/vdb /run/fcsbx-up
+mkdir -p /run/fcsbx-up/upper /run/fcsbx-up/work /run/fcsbx-up/root
+mount -t overlay overlay \
+  -o lowerdir=/,upperdir=/run/fcsbx-up/upper,workdir=/run/fcsbx-up/work /run/fcsbx-up/root
+R=/run/fcsbx-up/root
+
+IP=$(arg ip); GW=$(arg gw); WS=$(arg ws); KEY=$(arg key); NAME=$(arg name)
+
+echo "${NAME:-fcsbx}" > $R/etc/hostname
+printf "127.0.0.1 localhost\n127.0.1.1 %s\n" "${NAME:-fcsbx}" > $R/etc/hosts
+mkdir -p $R/etc/systemd/network
+cat > $R/etc/systemd/network/10-eth0.network <<NET
+[Match]
+Name=eth0 en*
+[Network]
+Address=$IP
+Gateway=$GW
+LinkLocalAddressing=no
+IPv6AcceptRA=no
+NET
+
+H=$R/home/agent
+mkdir -p $H/.ssh
+echo "$KEY" | base64 -d > $H/.ssh/authorized_keys
+chmod 700 $H/.ssh; chmod 600 $H/.ssh/authorized_keys
+chown -R 1000:1000 $H/.ssh
+
+# proxy endpoints (host side of the tap) for every login shell and for claude
+cat > $R/etc/profile.d/fcsbx.sh <<ENV
+export HTTP_PROXY=http://$GW:3128 HTTPS_PROXY=http://$GW:3128
+export http_proxy=http://$GW:3128 https_proxy=http://$GW:3128
+export NO_PROXY=$GW no_proxy=$GW
+export FCSBX_WORKSPACE='$WS'
+ENV
+mkdir -p $R/etc/apt/apt.conf.d
+echo "Acquire::http::Proxy \"http://$GW:3128\"; Acquire::https::Proxy \"http://$GW:3128\";" > $R/etc/apt/apt.conf.d/90fcsbx-proxy
+sed -i "s#@GW@#$GW#g" $H/.claude/settings.json 2>/dev/null || true
+
+# workspace: virtio-fs tag "ws" mounted at the same absolute path as on host
+if [ -n "$WS" ]; then
+  mkdir -p "$R$WS"
+  echo "ws $WS virtiofs defaults,noatime 0 0" >> $R/etc/fstab
+fi
+
+cd $R
+mkdir -p $R/run/fcsbx-oldroot
+pivot_root . run/fcsbx-oldroot
+exec chroot . /bin/sh -c 'umount -l /run/fcsbx-oldroot 2>/dev/null; exec /sbin/init' </dev/console >/dev/console 2>&1

@@ -1,0 +1,632 @@
+package main
+
+import (
+	"context"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+	"time"
+)
+
+type Sandbox struct {
+	Name      string    `json:"name"`
+	Template  string    `json:"template"`
+	Rootfs    string    `json:"rootfs"` // exact template image, pinned at creation
+	Workspace string    `json:"workspace"`
+	CPUs      int       `json:"cpus"`
+	MemMiB    int       `json:"mem_mib"`
+	DiskGiB   int       `json:"disk_gib"`
+	Allow     []string  `json:"allow,omitempty"`
+	Created   time.Time `json:"created"`
+}
+
+// Runtime is written by the supervisor while the VM runs.
+type Runtime struct {
+	PID     int    `json:"pid"`
+	Tap     int    `json:"tap"`
+	GuestIP string `json:"guest_ip"`
+	HostIP  string `json:"host_ip"`
+}
+
+func (s *Sandbox) dir() string          { return sandboxDir(s.Name) }
+func (s *Sandbox) path(f string) string { return filepath.Join(s.dir(), f) }
+
+func loadSandbox(name string) (*Sandbox, error) {
+	data, err := os.ReadFile(filepath.Join(sandboxDir(name), "sandbox.json"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("no sandbox %q", name)
+		}
+		return nil, err
+	}
+	var s Sandbox
+	return &s, json.Unmarshal(data, &s)
+}
+
+func allSandboxes() []*Sandbox {
+	ents, _ := os.ReadDir(filepath.Join(dataDir(), "sandboxes"))
+	var out []*Sandbox
+	for _, e := range ents {
+		if s, err := loadSandbox(e.Name()); err == nil {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func writeJSON(p string, v any) error {
+	data, _ := json.MarshalIndent(v, "", "  ")
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, p)
+}
+
+func (s *Sandbox) runtime() (*Runtime, bool) {
+	if !s.running() {
+		return nil, false
+	}
+	data, err := os.ReadFile(s.path("run.json"))
+	if err != nil {
+		return nil, false
+	}
+	var r Runtime
+	if json.Unmarshal(data, &r) != nil {
+		return nil, false
+	}
+	return &r, true
+}
+
+// running: the supervisor holds an exclusive flock on run.lock for the VM lifetime.
+func (s *Sandbox) running() bool {
+	f, err := os.OpenFile(s.path("run.lock"), os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		return true
+	}
+	syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return false
+}
+
+func flockNB(p string) (*os.File, bool) {
+	f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		return nil, false
+	}
+	if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		f.Close()
+		return nil, false
+	}
+	return f, true
+}
+
+// ---- run / create ----
+
+var nameRe = regexp.MustCompile(`[^a-z0-9-]+`)
+
+func cmdRun(args []string, attach bool) error {
+	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	name := fs.String("name", "", "sandbox name")
+	tpl := fs.String("template", "claude", "template")
+	cpus := fs.Int("cpus", 4, "vCPUs")
+	mem := fs.Int("memory", 4096, "RAM MiB")
+	disk := fs.Int("disk", 20, "writable layer GiB")
+	shell := fs.Bool("shell", false, "attach bash instead of claude")
+	var allow multiFlag
+	fs.Var(&allow, "allow", "extra allowed domain")
+	fs.Parse(args)
+	rest := fs.Args()
+	var extra []string
+	for i, a := range rest {
+		if a == "--" {
+			rest, extra = rest[:i], rest[i+1:]
+			break
+		}
+	}
+	dir := "."
+	if len(rest) > 0 {
+		dir = rest[0]
+	}
+	if len(rest) > 1 {
+		extra = append(rest[1:], extra...)
+	}
+	ws, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	if ws, err = filepath.EvalSymlinks(ws); err != nil {
+		return err
+	}
+	if err := checkWorkspace(ws); err != nil {
+		return err
+	}
+	if *name == "" {
+		*name = strings.Trim(nameRe.ReplaceAllString(strings.ToLower("claude-"+filepath.Base(ws)), "-"), "-")
+		if old, err := loadSandbox(*name); err == nil && old.Workspace != ws {
+			*name = fmt.Sprintf("%s-%x", *name, sha1.Sum([]byte(ws)))[:len(*name)+7]
+		}
+	}
+
+	sb, err := loadSandbox(*name)
+	if err != nil {
+		if sb, err = createSandbox(*name, *tpl, ws, *cpus, *mem, *disk, allow); err != nil {
+			return err
+		}
+		fmt.Printf("created %s (workspace %s)\n", sb.Name, ws)
+	} else if sb.Workspace != ws {
+		return fmt.Errorf("sandbox %s is bound to %s", sb.Name, sb.Workspace)
+	}
+	if !attach {
+		return nil
+	}
+	if err := startSandbox(sb.Name); err != nil {
+		return err
+	}
+	if *shell {
+		return sshExec(sb, nil)
+	}
+	return sshExec(sb, append([]string{"claude"}, extra...))
+}
+
+type multiFlag []string
+
+func (m *multiFlag) String() string     { return strings.Join(*m, ",") }
+func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
+
+// checkWorkspace refuses to expose $HOME (or /) to the guest: it would hand over
+// ~/.ssh, ~/.claude credentials, ~/.config/fcsbx...
+func checkWorkspace(ws string) error {
+	st, err := os.Stat(ws)
+	if err != nil || !st.IsDir() {
+		return fmt.Errorf("workspace %s is not a directory", ws)
+	}
+	h, _ := filepath.EvalSymlinks(home())
+	if ws == "/" || ws == h || strings.HasPrefix(h+"/", ws+"/") {
+		return fmt.Errorf("refusing to share %s: it contains your home directory (credentials, ssh keys)", ws)
+	}
+	for _, p := range []string{dataDir(), configDir(), filepath.Join(h, ".ssh"), filepath.Join(h, ".claude")} {
+		if ws == p || strings.HasPrefix(ws+"/", p+"/") {
+			return fmt.Errorf("refusing to share %s (sensitive path)", ws)
+		}
+	}
+	return nil
+}
+
+func createSandbox(name, tpl, ws string, cpus, mem, disk int, allow []string) (*Sandbox, error) {
+	if nameRe.MatchString(name) || name == "" {
+		return nil, fmt.Errorf("invalid name %q (a-z 0-9 -)", name)
+	}
+	rootfs, err := currentRootfs(tpl)
+	if err != nil {
+		return nil, err
+	}
+	sb := &Sandbox{Name: name, Template: tpl, Rootfs: rootfs, Workspace: ws, CPUs: cpus,
+		MemMiB: mem, DiskGiB: disk, Allow: allow, Created: time.Now()}
+	if err := os.MkdirAll(sb.dir(), 0700); err != nil {
+		return nil, err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			os.RemoveAll(sb.dir())
+		}
+	}()
+	// writable layer: sparse file + empty ext4 (overlay upper, mounted by fcsbx-init)
+	up := sb.path("upper.ext4")
+	if err := os.WriteFile(up, nil, 0600); err != nil {
+		return nil, err
+	}
+	if err := os.Truncate(up, int64(disk)<<30); err != nil {
+		return nil, err
+	}
+	mkfs := "/sbin/mkfs.ext4"
+	if _, err := os.Stat(mkfs); err != nil {
+		mkfs = "mkfs.ext4"
+	}
+	if out, err := exec.Command(mkfs, "-q", "-F", "-L", "fcsbx-upper", "-m", "0", up).CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("mkfs.ext4: %v: %s", err, out)
+	}
+	// per-sandbox ssh identity
+	if out, err := exec.Command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "fcsbx-"+name,
+		"-f", sb.path("id_ed25519")).CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("ssh-keygen: %v: %s", err, out)
+	}
+	if err := writeJSON(sb.path("sandbox.json"), sb); err != nil {
+		return nil, err
+	}
+	ok = true
+	return sb, nil
+}
+
+// ---- start / stop / rm ----
+
+func startSandbox(name string) error {
+	sb, err := loadSandbox(name)
+	if err != nil {
+		return err
+	}
+	if !sb.running() {
+		self, _ := os.Executable()
+		logf, err := os.OpenFile(sb.path("supervisor.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+		if err != nil {
+			return err
+		}
+		c := exec.Command(self, "_supervise", name)
+		c.Stdout, c.Stderr = logf, logf
+		c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if err := c.Start(); err != nil {
+			return err
+		}
+		logf.Close()
+		done := make(chan error, 1)
+		go func() { done <- c.Wait() }()
+		fmt.Fprintf(os.Stderr, "starting %s", name)
+		t0 := time.Now()
+		for {
+			select {
+			case <-done:
+				fmt.Fprintln(os.Stderr)
+				tail, _ := os.ReadFile(sb.path("supervisor.log"))
+				return fmt.Errorf("supervisor exited:\n%s", tail)
+			case <-time.After(200 * time.Millisecond):
+			}
+			if rt, ok := sb.runtime(); ok && sshReady(sb, rt) {
+				fmt.Fprintf(os.Stderr, " ready in %.1fs (%s)\n", time.Since(t0).Seconds(), rt.GuestIP)
+				return nil
+			}
+			if time.Since(t0) > 90*time.Second {
+				fmt.Fprintln(os.Stderr)
+				return fmt.Errorf("timeout waiting for guest ssh (fcsbx logs --serial %s)", name)
+			}
+			fmt.Fprint(os.Stderr, ".")
+		}
+	}
+	return nil
+}
+
+func sshReady(sb *Sandbox, rt *Runtime) bool {
+	c, err := net.DialTimeout("tcp", rt.GuestIP+":22", 300*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	c.Close()
+	return exec.Command("ssh", append(sshArgs(sb, rt, false), "true")...).Run() == nil
+}
+
+func stopSandbox(name string) error {
+	sb, err := loadSandbox(name)
+	if err != nil {
+		return err
+	}
+	rt, ok := sb.runtime()
+	if !ok {
+		return nil
+	}
+	syscall.Kill(rt.PID, syscall.SIGTERM)
+	for i := 0; i < 300 && sb.running(); i++ {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if sb.running() {
+		return fmt.Errorf("still running (pid %d)", rt.PID)
+	}
+	fmt.Println("stopped", name)
+	return nil
+}
+
+func cmdRm(args []string) error {
+	force := false
+	var names []string
+	for _, a := range args {
+		if a == "-f" || a == "--force" {
+			force = true
+		} else {
+			names = append(names, a)
+		}
+	}
+	return forEachName(names, func(n string) error {
+		sb, err := loadSandbox(n)
+		if err != nil {
+			return err
+		}
+		if sb.running() {
+			if !force {
+				return fmt.Errorf("running (stop it or use -f)")
+			}
+			if err := stopSandbox(n); err != nil {
+				return err
+			}
+		}
+		fmt.Println("removed", n)
+		return os.RemoveAll(sb.dir())
+	})
+}
+
+func cmdLs() error {
+	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "NAME\tSTATE\tIP\tTEMPLATE\tCPU/MEM\tWORKSPACE")
+	for _, sb := range allSandboxes() {
+		state, ip := "stopped", "-"
+		if rt, ok := sb.runtime(); ok {
+			state, ip = "running", rt.GuestIP
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d/%dM\t%s\n", sb.Name, state, ip, sb.Template, sb.CPUs, sb.MemMiB, sb.Workspace)
+	}
+	return tw.Flush()
+}
+
+// ---- ssh ----
+
+func sshArgs(sb *Sandbox, rt *Runtime, tty bool) []string {
+	a := []string{"-i", sb.path("id_ed25519"), "-o", "IdentitiesOnly=yes",
+		// host key is regenerated per sandbox on a private point-to-point link
+		"-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+		"-o", "LogLevel=ERROR", "-o", "ConnectTimeout=2", "-o", "BatchMode=yes"}
+	if tty {
+		a = append(a, "-t", "-o", "SendEnv=TERM COLORTERM")
+	}
+	return append(a, "agent@"+rt.GuestIP)
+}
+
+func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+
+// sshExec replaces the current process with an interactive ssh session in the
+// workspace directory (login shell so /etc/profile.d proxy env is loaded).
+func sshExec(sb *Sandbox, cmd []string) error {
+	rt, ok := sb.runtime()
+	if !ok {
+		return fmt.Errorf("%s is not running", sb.Name)
+	}
+	script := "cd " + shQuote(sb.Workspace) + " && exec bash -l"
+	if len(cmd) > 0 {
+		q := make([]string, len(cmd))
+		for i, c := range cmd {
+			q[i] = shQuote(c)
+		}
+		script = "cd " + shQuote(sb.Workspace) + " && exec bash -lc " + shQuote("exec "+strings.Join(q, " "))
+	}
+	return sshRun(sb, rt, script)
+}
+
+func sshExecScript(sb *Sandbox, cmd string) error {
+	rt, ok := sb.runtime()
+	if !ok {
+		return fmt.Errorf("%s is not running", sb.Name)
+	}
+	return sshRun(sb, rt, "cd "+shQuote(sb.Workspace)+" && exec bash -lc "+shQuote(cmd))
+}
+
+func sshRun(sb *Sandbox, rt *Runtime, script string) error {
+	sshPath, err := exec.LookPath("ssh")
+	if err != nil {
+		return err
+	}
+	argv := append([]string{"ssh"}, sshArgs(sb, rt, true)...)
+	argv = append(argv, script)
+	return syscall.Exec(sshPath, argv, os.Environ())
+}
+
+func cmdShell(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("sandbox name required")
+	}
+	if err := startSandbox(args[0]); err != nil {
+		return err
+	}
+	sb, _ := loadSandbox(args[0])
+	if len(args) > 1 { // ssh semantics: words joined, interpreted by the guest shell
+		return sshExecScript(sb, strings.Join(args[1:], " "))
+	}
+	return sshExec(sb, nil)
+}
+
+func cmdLogs(args []string) error {
+	file := "proxy.log"
+	var name string
+	for _, a := range args {
+		switch a {
+		case "--serial":
+			file = "serial.log"
+		case "--supervisor":
+			file = "supervisor.log"
+		default:
+			name = a
+		}
+	}
+	sb, err := loadSandbox(name)
+	if err != nil {
+		return err
+	}
+	f, err := os.Open(sb.path(file))
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = io.Copy(os.Stdout, f)
+	return err
+}
+
+// ---- supervisor (detached, one per running sandbox) ----
+
+func supervise(name string) error {
+	sb, err := loadSandbox(name)
+	if err != nil {
+		return err
+	}
+	lock, ok := flockNB(sb.path("run.lock"))
+	if !ok {
+		return fmt.Errorf("already running")
+	}
+	defer lock.Close()
+
+	// claim a free tap
+	taps := existingTaps()
+	if len(taps) == 0 {
+		return fmt.Errorf("no %s* taps: run `sudo fcsbx setup`", tapPrefix)
+	}
+	tap := -1
+	for _, i := range taps {
+		os.MkdirAll(filepath.Join(dataDir(), "locks"), 0700)
+		if f, ok := flockNB(filepath.Join(dataDir(), "locks", tapName(i)+".lock")); ok {
+			defer f.Close()
+			tap = i
+			break
+		}
+	}
+	if tap < 0 {
+		return fmt.Errorf("all %d taps busy (sudo fcsbx setup --taps N)", len(taps))
+	}
+	rt := &Runtime{PID: os.Getpid(), Tap: tap, GuestIP: guestIP(tap), HostIP: hostIP(tap)}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// egress proxy + anthropic credential proxy bound on the host side of this tap only
+	logf, err := os.OpenFile(sb.path("proxy.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return err
+	}
+	defer logf.Close()
+	stopProxy, err := startProxies(ctx, rt.HostIP, sb, logf)
+	if err != nil {
+		return err
+	}
+	defer stopProxy()
+
+	chBin, err := hostBin("cloud-hypervisor", "FCSBX_CH")
+	if err != nil {
+		return err
+	}
+	vfsBin, err := hostBin("virtiofsd", "FCSBX_VIRTIOFSD")
+	if err != nil {
+		return err
+	}
+	wsSock, apiSock := sb.path("ws.sock"), sb.path("api.sock")
+	os.Remove(wsSock)
+	os.Remove(apiSock)
+
+	vfs := exec.Command(vfsBin, "--socket-path", wsSock, "--shared-dir", sb.Workspace,
+		"--sandbox", "namespace", "--cache", "auto", "--inode-file-handles=never",
+		"--xattr", "--log-level", "warn")
+	vfs.Stdout, vfs.Stderr = os.Stdout, os.Stderr
+	vfs.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	if err := vfs.Start(); err != nil {
+		return fmt.Errorf("virtiofsd: %w", err)
+	}
+	defer vfs.Process.Kill()
+	if !waitFile(wsSock, 5*time.Second) {
+		return fmt.Errorf("virtiofsd socket did not appear")
+	}
+
+	pub, err := os.ReadFile(sb.path("id_ed25519.pub"))
+	if err != nil {
+		return err
+	}
+	cmdline := strings.Join([]string{
+		"console=ttyS0", "root=/dev/vda", "ro", "rootfstype=ext4", "init=/sbin/fcsbx-init", "quiet",
+		"fcsbx.ip=" + rt.GuestIP + "/30", "fcsbx.gw=" + rt.HostIP,
+		"fcsbx.ws=" + sb.Workspace, // validated: no spaces allowed below
+		"fcsbx.key=" + base64.StdEncoding.EncodeToString(pub),
+		"fcsbx.name=" + sb.Name,
+	}, " ")
+	if strings.ContainsAny(sb.Workspace, " \t\n\"'") {
+		return fmt.Errorf("workspace path with spaces/quotes not supported")
+	}
+	mac := fmt.Sprintf("06:fc:5b:00:%02x:02", tap)
+	ch := exec.Command(chBin,
+		"--kernel", kernelPath(),
+		"--cmdline", cmdline,
+		"--cpus", fmt.Sprintf("boot=%d", sb.CPUs),
+		"--memory", fmt.Sprintf("size=%dM,shared=on", sb.MemMiB),
+		"--disk", "path="+sb.Rootfs+",readonly=on,image_type=raw",
+		"path="+sb.path("upper.ext4")+",image_type=raw",
+		"--fs", "tag=ws,socket="+wsSock,
+		"--net", "tap="+tapName(tap)+",mac="+mac,
+		"--rng", "src=/dev/urandom",
+		"--serial", "file="+sb.path("serial.log"),
+		"--console", "off",
+		"--api-socket", "path="+apiSock,
+	)
+	ch.Stdout, ch.Stderr = os.Stdout, os.Stderr
+	ch.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	if err := ch.Start(); err != nil {
+		return fmt.Errorf("cloud-hypervisor: %w", err)
+	}
+	if err := writeJSON(sb.path("run.json"), rt); err != nil {
+		ch.Process.Kill()
+		return err
+	}
+	defer os.Remove(sb.path("run.json"))
+	fmt.Printf("%s supervisor pid %d: tap %s guest %s ch pid %d\n", time.Now().Format(time.RFC3339), rt.PID, tapName(tap), rt.GuestIP, ch.Process.Pid)
+
+	exited := make(chan error, 1)
+	go func() { exited <- ch.Wait() }()
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+
+	select {
+	case err := <-exited:
+		fmt.Println("vm exited:", err)
+		return nil
+	case s := <-sig:
+		fmt.Println("got", s, "- shutting down guest")
+	}
+	// graceful: poweroff via ssh, then ACPI power button, then kill
+	exec.Command("ssh", append(sshArgs(sb, rt, false), "sudo systemctl poweroff")...).Run()
+	select {
+	case <-exited:
+		fmt.Println("vm powered off")
+		return nil
+	case <-time.After(15 * time.Second):
+	}
+	chAPI(apiSock, "PUT", "vm.power-button")
+	select {
+	case <-exited:
+	case <-time.After(5 * time.Second):
+		fmt.Println("killing vm")
+		ch.Process.Kill()
+		<-exited
+	}
+	return nil
+}
+
+func waitFile(p string, d time.Duration) bool {
+	for t := time.Now(); time.Since(t) < d; time.Sleep(50 * time.Millisecond) {
+		if _, err := os.Stat(p); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// chAPI calls the cloud-hypervisor REST API over its unix socket.
+func chAPI(sock, method, endpoint string) error {
+	c := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", sock)
+		}}}
+	req, _ := http.NewRequest(method, "http://localhost/api/v1/"+endpoint, nil)
+	resp, err := c.Do(req)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
+}

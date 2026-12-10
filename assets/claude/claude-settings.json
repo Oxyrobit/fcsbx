@@ -1,0 +1,11 @@
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://@GW@:8080",
+    "ANTHROPIC_API_KEY": "sk-ant-fcsbx-placeholder",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "DISABLE_AUTOUPDATER": "1",
+    "IS_SANDBOX": "1"
+  },
+  "skipDangerousModePermissionPrompt": true,
+  "permissions": { "defaultMode": "bypassPermissions" }
+}
