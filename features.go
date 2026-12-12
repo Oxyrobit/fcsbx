@@ -527,6 +527,9 @@ _fcsbx() {
   case "$cmd" in
     start|stop|rm|shell|exec|logs|check|inspect|fetch)
       COMPREPLY=($(compgen -W "$(fcsbx ls -q 2>/dev/null)" -- "$cur")) ;;
+    allow)
+      if [ "$COMP_CWORD" -eq 2 ]; then COMPREPLY=($(compgen -W "add rm ls" -- "$cur"))
+      else COMPREPLY=($(compgen -W "$(fcsbx ls -q 2>/dev/null)" -- "$cur")); fi ;;
     port)
       if [ "$COMP_CWORD" -eq 2 ]; then COMPREPLY=($(compgen -W "publish unpublish ls" -- "$cur"))
       else COMPREPLY=($(compgen -W "$(fcsbx ls -q 2>/dev/null)" -- "$cur")); fi ;;
@@ -626,4 +629,99 @@ func cmdFetch(args []string) error {
 		}
 		return fetchClone(sb)
 	})
+}
+
+// ======================= allow =======================
+
+var domainRe = regexp.MustCompile(`^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}$`)
+
+func parseDomain(s string) (string, error) {
+	d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), "."))
+	if strings.Contains(d, "://") || strings.ContainsAny(d, "/:") || !domainRe.MatchString(d) {
+		return "", fmt.Errorf("invalid domain %q (want example.com or *.example.com, no scheme/port/path)", s)
+	}
+	return d, nil
+}
+
+// normAllow lowercases --allow values given at creation; invalid ones are kept
+// as typed (they simply never match) to stay compatible with older sandboxes.
+func normAllow(in []string) []string {
+	var out []string
+	for _, s := range in {
+		if d, err := parseDomain(s); err == nil {
+			s = d
+		}
+		if !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// fcsbx allow add|rm NAME DOMAIN... | ls [NAME]
+func cmdAllow(args []string) error {
+	usage := fmt.Errorf("usage: fcsbx allow add|rm NAME DOMAIN... | allow ls [NAME]")
+	if len(args) == 0 {
+		return usage
+	}
+	switch args[0] {
+	case "ls":
+		tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "SANDBOX\tDOMAIN")
+		for _, sb := range allSandboxes() {
+			if len(args) > 1 && sb.Name != args[1] {
+				continue
+			}
+			for _, d := range sb.Allow {
+				fmt.Fprintf(tw, "%s\t%s\n", sb.Name, d)
+			}
+		}
+		tw.Flush()
+		fmt.Printf("(+ global list for all sandboxes: %s)\n", allowlistPath())
+		return nil
+	case "add", "rm":
+		if len(args) < 3 {
+			return usage
+		}
+		sb, err := loadSandbox(args[1])
+		if err != nil {
+			return err
+		}
+		if args[0] == "add" {
+			for _, s := range args[2:] {
+				if _, err := parseDomain(s); err != nil {
+					return err
+				}
+			}
+		}
+		allow := slices.Clone(sb.Allow)
+		for _, s := range args[2:] {
+			d, err := parseDomain(s)
+			if err != nil && args[0] == "add" {
+				return err
+			}
+			if err != nil {
+				d = s
+			}
+			if args[0] == "add" {
+				if slices.Contains(allow, d) {
+					fmt.Println("already allowed", d)
+					continue
+				}
+				allow = append(allow, d)
+				fmt.Println("allowed", d)
+			} else {
+				n := len(allow)
+				allow = slices.DeleteFunc(allow, func(x string) bool { return x == d })
+				if len(allow) == n {
+					fmt.Println("not in list", d)
+				} else {
+					fmt.Println("removed", d)
+				}
+			}
+		}
+		sb.Allow = allow
+		return writeJSON(sb.path("sandbox.json"), sb)
+	}
+	return usage
 }

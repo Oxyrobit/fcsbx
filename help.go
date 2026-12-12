@@ -99,6 +99,15 @@ on the host is never touched. -f stops a running sandbox first.`},
 	{"ls", "fcsbx ls [-q]", "list sandboxes", `-q prints names only. Aliases: list, ps.`},
 	{"inspect", "fcsbx inspect NAME...", "show sandbox details (JSON)",
 		`Configuration, runtime (pid, tap, IP) and state. Environment values are masked.`},
+	{"allow", "fcsbx allow add|rm NAME DOMAIN... | fcsbx allow ls [NAME]", "manage a sandbox's extra allowed domains",
+		`DOMAIN: example.com, or *.example.com for its subdomains (not example.com itself).
+Applied immediately, also to a running sandbox (the proxy re-reads it on every request).
+Domains allowed for every sandbox: ~/.config/fcsbx/allowlist.
+
+Examples:
+  fcsbx allow add claude-app example.com '*.example.com'
+  fcsbx allow rm claude-app example.com
+  fcsbx allow ls`},
 	{"port", "fcsbx port publish|unpublish NAME SPEC... | fcsbx port ls [NAME]", "manage published ports",
 		`SPEC: [[HOST_IP:]HOST_PORT:]GUEST_PORT[/tcp] (host IP default 127.0.0.1).
 Applied immediately to a running sandbox, saved for the next start otherwise.

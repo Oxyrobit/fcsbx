@@ -140,6 +140,7 @@ Every command has detailed help: `fcsbx help COMMAND` or `fcsbx COMMAND --help`.
 | `fcsbx ls [-q]` | List sandboxes: state, IP, volumes, ports, workspace (`-q`: names only) |
 | `fcsbx inspect NAME...` | Full details as JSON (environment values masked) |
 | `fcsbx shell NAME [CMD...]` | Login shell, or run a command, in the workspace inside the VM |
+| `fcsbx allow add\|rm NAME DOMAIN...` / `allow ls [NAME]` | Per-sandbox extra allowed domains, applied live |
 | `fcsbx port publish\|unpublish NAME SPEC...` / `port ls [NAME]` | Publish guest TCP ports on the host, live |
 | `fcsbx cp NAME:PATH HOSTPATH` / `cp HOSTPATH NAME:PATH` | Copy files (recursive; relative guest paths = workspace) |
 | `fcsbx fetch NAME...` | Bring the branches of a `--clone` sandbox into `refs/remotes/fcsbx-NAME/*` |
@@ -288,7 +289,8 @@ git merge fcsbx-claude-project/fix-42
   - `8080`: Anthropic API reverse proxy with credential injection.
 - Allowlist: `~/.config/fcsbx/allowlist` (created with defaults on first use: GitHub, GitLab, npm,
   PyPI, Go proxy, crates.io, RubyGems, Maven Central, Ubuntu/Debian mirrors). One domain per line,
-  `*.domain` matches subdomains. Re-read on every request. Per-sandbox additions: `--allow`.
+  `*.domain` matches subdomains. Re-read on every request. Per-sandbox additions: `--allow` at creation, or live with
+  `fcsbx allow add NAME example.com '*.example.com'` (`allow rm`, `allow ls`).
 - The proxy refuses destinations resolving to loopback, private, link-local or multicast addresses,
   even for allowlisted names.
 - Sandboxes cannot reach each other nor other sandboxes' proxies.
@@ -412,7 +414,7 @@ Environment overrides: `FCSBX_CH`, `FCSBX_VIRTIOFSD`, `FCSBX_KERNEL`, `XDG_DATA_
 | `timeout waiting for guest ssh` | `fcsbx logs --serial NAME`, `fcsbx logs --supervisor NAME` |
 | `virtiofsd: ... operation not permitted` | unprivileged user namespaces are disabled (see prerequisites) |
 | Claude: `API Error: 401` / `Please run /login` | no valid credential on the host: `fcsbx doctor`, see [Credentials](#credentials) |
-| `403 fcsbx: blocked by egress policy: <host>` | domain not allowlisted: edit `~/.config/fcsbx/allowlist` or `--allow` |
+| `403 fcsbx: blocked by egress policy: <host>` | domain not allowlisted: edit `~/.config/fcsbx/allowlist` or `fcsbx allow add NAME <host>` |
 | `refusing to start: new .git in a shared directory` | a `.git` appeared in the workspace: inspect it, then `fcsbx check --accept NAME` |
 | `refusing to share ...` | the workspace is (or contains) a sensitive directory; use a project subdirectory |
 

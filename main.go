@@ -48,6 +48,8 @@ func main() {
 		err = cmdLs(args)
 	case "port":
 		err = cmdPort(args)
+	case "allow":
+		err = cmdAllow(args)
 	case "cp":
 		err = cmdCp(args)
 	case "inspect":

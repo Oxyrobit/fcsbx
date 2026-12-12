@@ -227,7 +227,7 @@ func cmdRun(args []string, attach bool) error {
 			return err
 		}
 		sb = &Sandbox{Name: *name, Template: *tpl, Workspace: ws, CPUs: *cpus, MemMiB: *mem, DiskGiB: *disk,
-			Allow: allow, GitRW: *gitRW, Volumes: vols, Ports: ports, Env: env, Clone: *clone}
+			Allow: normAllow(allow), GitRW: *gitRW, Volumes: vols, Ports: ports, Env: env, Clone: *clone}
 		if err := createSandbox(sb); err != nil {
 			return err
 		}

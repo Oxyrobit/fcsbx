@@ -56,8 +56,21 @@ docs.anthropic.com
 docs.claude.com
 `
 
+// Policy is re-read on every request: the global allowlist file and the
+// sandbox's own "allow" list (sandbox.json), so `fcsbx allow` applies live.
 type Policy struct {
-	extra []string
+	name string
+}
+
+func (p *Policy) extra() []string {
+	if p.name == "" {
+		return nil
+	}
+	sb, err := loadSandbox(p.name)
+	if err != nil {
+		return nil
+	}
+	return sb.Allow
 }
 
 func allowlistPath() string { return filepath.Join(configDir(), "allowlist") }
@@ -70,7 +83,7 @@ func (p *Policy) allowed(host string) bool {
 		os.WriteFile(allowlistPath(), []byte(defaultAllowlist), 0600)
 		data = []byte(defaultAllowlist)
 	}
-	rules := append(strings.Split(string(data), "\n"), p.extra...)
+	rules := append(strings.Split(string(data), "\n"), p.extra()...)
 	for _, r := range rules {
 		r = strings.ToLower(strings.TrimSpace(r))
 		if r == "" || r[0] == '#' {
@@ -124,7 +137,7 @@ func (l *proxyLog) printf(format string, a ...any) {
 
 func startProxies(ctx context.Context, hostIP string, sb *Sandbox, w io.Writer) (func(), error) {
 	lg := &proxyLog{w: w}
-	pol := &Policy{extra: sb.Allow}
+	pol := &Policy{name: sb.Name}
 
 	target, _ := url.Parse("https://api.anthropic.com")
 	rp := &httputil.ReverseProxy{
